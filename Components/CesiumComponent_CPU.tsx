@@ -46,6 +46,10 @@ export const CesiumComponent_CPU: React.FC<{
   React.useEffect(() => {
     if (cesiumViewer.current || !cesiumContainerRef.current) return;
 
+    // Set token but disable Ion by default
+    CesiumJs.Ion.defaultAccessToken = process.env
+      .NEXT_PUBLIC_CESIUM_TOKEN as string;
+
     cesiumViewer.current = new CesiumJs.Viewer(cesiumContainerRef.current, {
       maximumRenderTimeChange: Infinity,
       shadows: false,
@@ -53,11 +57,12 @@ export const CesiumComponent_CPU: React.FC<{
       baseLayer: CesiumJs.ImageryLayer.fromProviderAsync(
         Promise.resolve(
           new CesiumJs.UrlTemplateImageryProvider({
-            url: `${process.env.NEXT_PUBLIC_TILES_URL}{z}/{x}/{reverseY}.png`,
+            url: `${process.env.NEXT_PUBLIC_TILES_URL}{z}/{x}/{y}.png`,
             tilingScheme: new CesiumJs.WebMercatorTilingScheme(),
             tileWidth: 256,
             tileHeight: 256,
             maximumLevel: 5,
+            subdomains: ['a', 'b', 'c'],
             credit: undefined,
           })
         ),
@@ -70,20 +75,21 @@ export const CesiumComponent_CPU: React.FC<{
     viewer.clock.canAnimate = true;
     viewer.clock.shouldAnimate = true;
 
-    cesiumViewer.current.clock.startTime = CesiumJs.JulianDate.fromDate(
-      new Date("2024-04-14T00:00:00.000Z")
-    );
+    let now = new Date();
+    cesiumViewer.current.clock.startTime = CesiumJs.JulianDate.fromDate(now);
+
+    let simDays = 5;
     cesiumViewer.current.clock.stopTime = CesiumJs.JulianDate.fromDate(
-      new Date("2024-04-17T00:00:00.000Z")
+      new Date(now.getTime() + simDays * 24 * 60 * 60 * 1000)
     );
-    cesiumViewer.current.clock.currentTime = CesiumJs.JulianDate.fromDate(
-      new Date("2024-04-14T00:00:00.000Z")
+    cesiumViewer.current.clock.currentTime = CesiumJs.JulianDate.clone(
+      viewer.clock.startTime
     );
 
     viewer.clock.currentTime = CesiumJs.JulianDate.clone(
       viewer.clock.startTime
     );
-    viewer.clock.multiplier = 300;
+    viewer.clock.multiplier = 10;
 
     viewer.scene.screenSpaceCameraController.minimumZoomDistance =
       6378135 + 500000;

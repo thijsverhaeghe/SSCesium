@@ -16,7 +16,7 @@ type Props = {
 export const Home: NextPage<
   InferGetServerSidePropsType<typeof getServerSideProps>
 > = ({ ssrTles }) => {
-  const websiteTitle = "sgp4.gl | GPU accelerated SGP4";
+  const websiteTitle = "SSC - Satellites";
   const websiteDescription =
     "3d satellite visualization using sgp4.gl, CesiumJs, and Next.js";
 
@@ -24,7 +24,7 @@ export const Home: NextPage<
 
   useEffect(() => {
     const fetchTLEs = async () => {
-      const res = await fetch("/tle_04_13_2024.txt");
+      const res = await fetch("/polar_tle.txt");
       const tleData = await res.text();
 
       if (typeof tleData === "string" && tleData.length) {

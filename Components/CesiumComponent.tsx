@@ -85,6 +85,7 @@ export const CesiumComponent: React.FC<{
   React.useEffect(() => {
     if (cesiumViewer.current || !cesiumContainerRef.current) return;
 
+    // Set token but disable Ion by default
     CesiumJs.Ion.defaultAccessToken = process.env
       .NEXT_PUBLIC_CESIUM_TOKEN as string;
 
@@ -95,11 +96,12 @@ export const CesiumComponent: React.FC<{
       baseLayer: CesiumJs.ImageryLayer.fromProviderAsync(
         Promise.resolve(
           new CesiumJs.UrlTemplateImageryProvider({
-            url: `${process.env.NEXT_PUBLIC_TILES_URL}{z}/{x}/{reverseY}.png`,
+            url: `${process.env.NEXT_PUBLIC_TILES_URL}{z}/{x}/{y}.png`,
             tilingScheme: new CesiumJs.WebMercatorTilingScheme(),
             tileWidth: 256,
             tileHeight: 256,
             maximumLevel: 5,
+            subdomains: ['a', 'b', 'c'],
             credit: undefined,
           })
         ),
@@ -114,16 +116,17 @@ export const CesiumComponent: React.FC<{
     viewer.clock.canAnimate = true;
     viewer.clock.shouldAnimate = true;
 
-    viewer.clock.startTime = CesiumJs.JulianDate.fromDate(
-      new Date("2024-04-14T00:00:00.000Z")
-    );
+    let now = new Date();
+    viewer.clock.startTime = CesiumJs.JulianDate.fromDate(now);
+
+    let simDays = 1;
     viewer.clock.stopTime = CesiumJs.JulianDate.fromDate(
-      new Date("2024-04-17T00:00:00.000Z")
+      new Date(now.getTime() + simDays * 24 * 60 * 60 * 1000)
     );
     viewer.clock.currentTime = CesiumJs.JulianDate.clone(
       viewer.clock.startTime
     );
-    viewer.clock.multiplier = 300;
+    viewer.clock.multiplier = 10;
 
     viewer.scene.screenSpaceCameraController.minimumZoomDistance =
       6378135 + 500000;
@@ -175,12 +178,29 @@ export const CesiumComponent: React.FC<{
       let idx = 0;
 
       // Build WasmElements / WasmConstants from valid TLEs
+      const currentTime = CesiumJs.JulianDate.now();
+      const maxAgeMinutes = 100000; // Limit to ~69 days for f32 precision
+      
       const parsed = TLEs.map((tle) => {
         if (typeof tle[1] === "string" && typeof tle[2] === "string") {
           const satName =
             typeof tle[0] === "string" && tle[0].length > 2
               ? tle[0].slice(2)
               : "Unknown";
+          
+          // Check TLE age before processing
+          const epochStr = tle[1].substring(18, 32);
+          const epochJul = tleEpochToJulian(CesiumJs, epochStr);
+          const ageMinutes = Math.abs(
+            CesiumJs.JulianDate.secondsDifference(currentTime, epochJul) / 60
+          );
+          
+          // Skip TLEs that are too old for f32 precision
+          if (ageMinutes > maxAgeMinutes) {
+            console.warn(`Skipping satellite ${satName}: TLE too old (${Math.floor(ageMinutes)} minutes)`);
+            return null;
+          }
+          
           try {
             const elements = WasmElements.from_tle(
               new TextEncoder().encode(satName),
@@ -197,6 +217,8 @@ export const CesiumComponent: React.FC<{
         (x): x is { elements: typeof WasmElements; tle: TLE } => x !== null
       );
 
+      console.log(`GPU: Using ${parsed.length} satellites out of ${TLEs.length} total TLEs`);
+      
       const constants = parsed.map(({ elements }) =>
         WasmConstants.from_elements(elements)
       );
@@ -296,6 +318,9 @@ export const CesiumComponent: React.FC<{
           }
         } catch (e) {
           console.error("GPU propagate loop error", e);
+          if (e instanceof Error && e.message.includes("f64 precision")) {
+            console.warn("GPU precision error detected. Consider using CPU mode for high precision calculations.");
+          }
         } finally {
           inflightRef.current--;
           requestAnimationFrame(propagateLoop);

@@ -31,7 +31,7 @@ export const PerformanceComparison: React.FunctionComponent<{
 }> = ({ TLEs }) => {
   const [CesiumJs, setCesiumJs] = React.useState<CesiumType | null>(null);
   const [selectedComponent, setSelectedComponent] =
-    React.useState<ComponentType>("GPU");
+    React.useState<ComponentType>("CPU");
   const [stats, setStats] = React.useState<PerformanceStats>({
     fps: 0,
     avgFrameTime: 0,
@@ -147,16 +147,46 @@ export const PerformanceComparison: React.FunctionComponent<{
     });
   }, [selectedComponent]);
 
+  // In PerformanceComparison.tsx, modify the state initialization:
+  const [username, setUsername] = React.useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('spacetrack-username') || '';
+    }
+    return '';
+  });
+
+  const [password, setPassword] = React.useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('spacetrack-password') || '';
+    }
+    return '';
+  });
+
+  // Add useEffect to save to localStorage when values change:
+  React.useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('spacetrack-username', username);
+    }
+  }, [username]);
+
+  React.useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('spacetrack-password', password);
+    }
+  }, [password]);
+
   const renderComponent = () => {
     if (!CesiumJs) return null;
 
+    const credentialProps = { username, password };
+
     switch (selectedComponent) {
       case "CPU":
-        return <CesiumComponentCPU CesiumJs={CesiumJs} TLEs={TLEs} />;
+        return <CesiumComponentCPU CesiumJs={CesiumJs} TLEs={TLEs}/>;
       case "GPU":
-        return <CesiumComponentGPU CesiumJs={CesiumJs} TLEs={TLEs} />;
+        return <CesiumComponentGPU CesiumJs={CesiumJs} TLEs={TLEs}/>;
       default:
-        return <CesiumComponentGPU CesiumJs={CesiumJs} TLEs={TLEs} />;
+        return <CesiumComponentGPU CesiumJs={CesiumJs} TLEs={TLEs}/>;
     }
   };
 
@@ -197,12 +227,12 @@ export const PerformanceComparison: React.FunctionComponent<{
 
   return (
     <div style={{ position: "relative", height: "100vh", width: "100vw" }}>
-      {/* Performance selector overlay */}
+      {/* Logo overlay */}
       <div
         style={{
           position: "absolute",
-          top: "10px",
-          left: "10px",
+          top: "20px",
+          left: "20px",
           zIndex: 1000,
           background: "rgba(0, 0, 0, 0.9)",
           color: "white",
@@ -210,32 +240,30 @@ export const PerformanceComparison: React.FunctionComponent<{
           borderRadius: "8px",
           fontFamily: "monospace",
           fontSize: "12px",
+          alignItems: "center",
+          display: "flex",
+          gap: "12px",
           minWidth: "320px",
         }}
       >
+        <img src="/SSC.png" alt="Logo" style={{
+        height: "102px",
+        width: "102px",
+          }} 
+        />
+      <div>
         <div
           style={{ marginBottom: "15px", fontWeight: "bold", fontSize: "14px" }}
         >
-          GPU vs CPU Performance Comparison ({TLEs.length.toLocaleString()}{" "}
-          satellites)
-        </div>
-        <div style={{ margin: "0 0 16px 0" }}>
-          <a
-            style={{ padding: "4px", background: "#0066ff", color: "#fff" }}
-            href="https://github.com/Kayhan-Space/sgp4gl-demo"
-            target="_blank"
-            rel="noreferrer noopener"
-          >
-            GitHub Source link
-          </a>
+          Belgian Space Security Centre
         </div>
 
         {/* Mode Selection */}
         <div
           style={{
             display: "flex",
-            flexDirection: "column",
-            gap: "8px",
+            flexDirection: "row",
+            gap: "16px",
             marginBottom: "15px",
           }}
         >
@@ -261,97 +289,60 @@ export const PerformanceComparison: React.FunctionComponent<{
           ))}
         </div>
 
-        {/* Current Mode Description */}
+        {/* Add an option to enter the space-track username and password in two fill in boxes*/}
+        {/* Space-Track Credentials */}
         <div
           style={{
-            marginBottom: "15px",
-            padding: "8px",
-            background: "rgba(255, 255, 255, 0.1)",
-            borderRadius: "4px",
-            fontSize: "11px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "6px",
+            marginBottom: "10px",
+            maxWidth: "280px",
           }}
         >
-          {getComponentDescription(selectedComponent)}
-        </div>
-
-        {/* Performance Stats */}
-        <div style={{ borderTop: "1px solid #444", paddingTop: "15px" }}>
-          <div style={{ fontWeight: "bold", marginBottom: "10px" }}>
-            📊 Real-time Performance Metrics
-          </div>
-
-          <div
+          <input
+            type="text"
+            placeholder="Space-Track Username"
+            value={username}
+            onChange={e => setUsername(e.target.value)}
             style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              gap: "8px",
+              padding: "6px",
+              borderRadius: "4px",
+              border: "1px solid #ccc",
+              fontSize: "12px",
+              width: "100%",
             }}
-          >
-            <div>
-              <span style={{ color: "#ccc" }}>FPS:</span>
-              <span
-                style={{
-                  color: getPerformanceColor(stats.fps, "fps"),
-                  fontWeight: "bold",
-                  marginLeft: "8px",
-                }}
-              >
-                {stats.fps}
-              </span>
-            </div>
-
-            <div>
-              <span style={{ color: "#ccc" }}>Avg Frame:</span>
-              <span
-                style={{
-                  color: getPerformanceColor(stats.avgFrameTime, "frameTime"),
-                  fontWeight: "bold",
-                  marginLeft: "8px",
-                }}
-              >
-                {stats.avgFrameTime}ms
-              </span>
-            </div>
-
-            <div>
-              <span style={{ color: "#ccc" }}>Min Frame:</span>
-              <span style={{ color: "#00ff00", marginLeft: "8px" }}>
-                {stats.minFrameTime}ms
-              </span>
-            </div>
-
-            <div>
-              <span style={{ color: "#ccc" }}>Max Frame:</span>
-              <span style={{ color: "#ff6666", marginLeft: "8px" }}>
-                {stats.maxFrameTime}ms
-              </span>
-            </div>
-          </div>
-
-          {/* Frame Variance and Display Info */}
-          <div style={{ marginTop: "8px", fontSize: "10px", color: "#ccc" }}>
-            Frame Variance: {stats.frameTimeVariance}ms² | Frames:{" "}
-            {stats.totalFrames}
-          </div>
-          <div style={{ fontSize: "10px", color: "#999" }}>
-            Display: {stats.displayRefreshRate}Hz | Target:{" "}
-            {stats.displayRefreshRate >= 100 ? "120+" : "60"} FPS
-          </div>
+          />
+          <input
+            type="password"
+            placeholder="Space-Track Password"
+            value={password}
+            onChange={e => setPassword(e.target.value)}
+            style={{
+              padding: "6px",
+              borderRadius: "4px",
+              border: "1px solid #ccc",
+              fontSize: "12px",
+              width: "100%",
+            }}
+          />
         </div>
 
+        {/* Description */}
         <div
           style={{
-            marginTop: "12px",
-            fontSize: "10px",
-            opacity: 0.7,
-            borderTop: "1px solid #333",
-            paddingTop: "8px",
+            fontSize: "11px",
+            fontStyle: "italic",
+            marginBottom: "15px",
+            maxWidth: "280px",
           }}
         >
-          {`💡 Lower frame times and higher smoothness scores indicate better
-          performance. Switch modes to compare the "butteryness" of each
-          implementation!`}
+          (currently monitoring {TLEs.length.toLocaleString()}{" "} satellites)
         </div>
+        </div>
+
+        
+        
       </div>
 
       {renderComponent()}
