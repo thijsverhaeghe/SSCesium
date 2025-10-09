@@ -175,10 +175,54 @@ export const PerformanceComparison: React.FunctionComponent<{
     }
   }, [password]);
 
+  // Add state for update status
+  const [isUpdating, setIsUpdating] = React.useState(false);
+  const [updateStatus, setUpdateStatus] = React.useState<string>('');
+
+  // Function to update TLE data
+  const handleUpdateTLE = async () => {
+    if (!username || !password) {
+      setUpdateStatus('Please enter both username and password');
+      return;
+    }
+
+    setIsUpdating(true);
+    setUpdateStatus('Updating TLE data...');
+
+    try {
+      const response = await fetch('/api/update-tle', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ username, password }),
+      });
+
+      const result = await response.json();
+
+      if (response.ok) {
+        setUpdateStatus('TLE data updated successfully!');
+        // Optionally reload the page to use new TLE data
+        setTimeout(() => {
+          window.location.reload();
+        }, 2000);
+      } else {
+        const errorMsg = result.error ? `${result.message}: ${result.error}` : result.message;
+        setUpdateStatus(`Error: ${errorMsg}`);
+        console.error('API Error:', result);
+      }
+    } catch (error) {
+      setUpdateStatus('Failed to update TLE data');
+      console.error('Update error:', error);
+    } finally {
+      setIsUpdating(false);
+      // Clear status after 5 seconds
+      setTimeout(() => setUpdateStatus(''), 5000);
+    }
+  };
+
   const renderComponent = () => {
     if (!CesiumJs) return null;
-
-    const credentialProps = { username, password };
 
     switch (selectedComponent) {
       case "CPU":
@@ -326,6 +370,33 @@ export const PerformanceComparison: React.FunctionComponent<{
               width: "100%",
             }}
           />
+          <button
+            onClick={handleUpdateTLE}
+            disabled={isUpdating || !username || !password}
+            style={{
+              padding: "8px 12px",
+              borderRadius: "4px",
+              border: "none",
+              backgroundColor: isUpdating || !username || !password ? "#666" : "#007acc",
+              color: "white",
+              fontSize: "12px",
+              cursor: isUpdating || !username || !password ? "not-allowed" : "pointer",
+              marginTop: "4px",
+            }}
+          >
+            {isUpdating ? "Updating..." : "Update TLE Data"}
+          </button>
+          {updateStatus && (
+            <div
+              style={{
+                fontSize: "11px",
+                marginTop: "4px",
+                color: updateStatus.includes("Error") || updateStatus.includes("Failed") ? "#ff6b6b" : "#4CAF50",
+              }}
+            >
+              {updateStatus}
+            </div>
+          )}
         </div>
 
         {/* Description */}

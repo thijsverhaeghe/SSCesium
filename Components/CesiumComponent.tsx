@@ -119,7 +119,7 @@ export const CesiumComponent: React.FC<{
     let now = new Date();
     viewer.clock.startTime = CesiumJs.JulianDate.fromDate(now);
 
-    let simDays = 1;
+    let simDays = 5; // default 5 day sim
     viewer.clock.stopTime = CesiumJs.JulianDate.fromDate(
       new Date(now.getTime() + simDays * 24 * 60 * 60 * 1000)
     );

@@ -24,7 +24,7 @@ export const Home: NextPage<
 
   useEffect(() => {
     const fetchTLEs = async () => {
-      const res = await fetch("/polar_tle.txt");
+      const res = await fetch("/new_tle.txt");
       const tleData = await res.text();
 
       if (typeof tleData === "string" && tleData.length) {

@@ -1,0 +1,103 @@
+import { NextApiRequest, NextApiResponse } from 'next';
+import fs from 'fs';
+import path from 'path';
+// import { redirect } from 'next/dist/server/api-utils';
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+    // Only allow POST requests
+    if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Method not allowed' });
+        return;
+    }
+
+    console.log('Request body:', req.body);
+    const { username, password } = req.body;
+
+    if (!username || !password) {
+        console.log('Missing credentials:', { username: !!username, password: !!password });
+        res.status(400).json({ message: 'Username and password are required' });
+        return;
+    }
+
+  try {
+    console.log('Attempting to fetch TLE data with credentials...');
+    
+    // First, login and capture the session cookies
+    const loginResponse = await fetch('https://www.space-track.org/ajaxauth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': 'Mozilla/5.0 (compatible; TLE-Updater/1.0)'
+        },
+        body: `identity=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`
+    });
+
+    console.log('Login response status:', loginResponse.status);
+
+    if (!loginResponse.ok) {
+      throw new Error(`Login failed with status: ${loginResponse.status}`);
+    }
+
+    // Extract and parse cookies from the login response
+    const setCookieHeader = loginResponse.headers.get('set-cookie');
+    console.log('Set-Cookie header:', setCookieHeader);
+    
+    if (!setCookieHeader) {
+      throw new Error('No set-cookie header received from login');
+    }
+    
+    // Parse cookies into a single cookie string
+    const cookies = setCookieHeader
+      .split(',')
+      .map((cookie: string) => cookie.split(';')[0].trim())
+      .join('; ');
+    
+    console.log('Parsed cookies:', cookies);
+
+    // Now use the authenticated session to fetch TLE data
+    const queryUrl = `https://www.space-track.org/basicspacedata/query/class/gp/decay_date/null-val/epoch/%3Enow-30/orderby/norad_cat_id/format/3le`;
+    
+    console.log('Trying query URL with cookies:', queryUrl);
+    
+    const tleResponse = await fetch(queryUrl, {
+      method: 'GET',  // Change to GET since we're using cookies now
+      headers: {
+        'Cookie': cookies,
+        'User-Agent': 'Mozilla/5.0 (compatible; TLE-Updater/1.0)'
+      }
+    });
+
+    console.log('TLE Response status:', tleResponse.status);
+
+    if (!tleResponse.ok) {
+      throw new Error(`Failed to fetch TLE data with status: ${tleResponse.status}`);
+    }
+
+    const tleData = await tleResponse.text();
+    console.log('TLE data length:', tleData.length);
+    console.log('TLE data preview:', tleData.substring(0, 200));
+
+    // Check if we got actual TLE data or an error page
+    if (tleData.includes('<!DOCTYPE html>') || tleData.includes('<html') || tleData.includes('error')) {
+      throw new Error('Received HTML response instead of TLE data - authentication may have failed');
+    }
+
+    // Check if we got empty data
+    if (tleData.trim().length === 0) {
+      throw new Error('Received empty TLE data');
+    }
+    
+    // Write to the public directory
+    const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
+    fs.writeFileSync(filePath, tleData);
+
+    res.status(200).json({ message: 'TLE file updated successfully' });
+  } catch (error) {
+    console.error('Error updating TLE file:', error);
+    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+    res.status(500).json({ 
+      message: 'Failed to update TLE file', 
+      error: errorMessage 
+    });
+  }
+}
