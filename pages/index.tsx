@@ -24,25 +24,64 @@ export const Home: NextPage<
 
   useEffect(() => {
     const fetchTLEs = async () => {
-      const res = await fetch("/new_tle.txt");
-      const tleData = await res.text();
+      try {
+        // Try to fetch from the new API endpoint first
+        const res = await fetch("/api/get-tle");
+        const result = await res.json();
 
-      if (typeof tleData === "string" && tleData.length) {
-        const tleLines = tleData.split(/\r?\n/);
-        const tleTriplets: TLE[] = [];
-        for (let i = 0; i < tleLines.length; i += 3) {
-          if (i + 2 < tleLines.length) {
-            const triplet: TLE = [
-              tle_cleaner(tleLines[i]),
-              tle_cleaner(tleLines[i + 1]),
-              tle_cleaner(tleLines[i + 2]),
-            ];
-            if (triplet[1] && triplet[2]) {
-              tleTriplets.push(triplet);
+        if (result.success && result.data) {
+          const tleData = result.data;
+          console.log(`Loaded TLE data (${result.length} chars) from ${result.isVercel ? 'Vercel Blob' : 'local file'}`);
+          
+          const tleLines = tleData.split(/\r?\n/);
+          const tleTriplets: TLE[] = [];
+          for (let i = 0; i < tleLines.length; i += 3) {
+            if (i + 2 < tleLines.length) {
+              const triplet: TLE = [
+                tle_cleaner(tleLines[i]),
+                tle_cleaner(tleLines[i + 1]),
+                tle_cleaner(tleLines[i + 2]),
+              ];
+              if (triplet[1] && triplet[2]) {
+                tleTriplets.push(triplet);
+              }
             }
           }
+          setTles(tleTriplets);
+        } else {
+          throw new Error(result.message || 'Failed to fetch TLE data');
         }
-        setTles(tleTriplets);
+      } catch (error) {
+        console.error('Error fetching TLEs from API:', error);
+        
+        // Fallback to direct file fetch (for backwards compatibility)
+        try {
+          const res = await fetch("/new_tle.txt");
+          if (res.ok) {
+            const tleData = await res.text();
+            console.log('Fallback: Loading TLE data from direct file access');
+            
+            if (typeof tleData === "string" && tleData.length) {
+              const tleLines = tleData.split(/\r?\n/);
+              const tleTriplets: TLE[] = [];
+              for (let i = 0; i < tleLines.length; i += 3) {
+                if (i + 2 < tleLines.length) {
+                  const triplet: TLE = [
+                    tle_cleaner(tleLines[i]),
+                    tle_cleaner(tleLines[i + 1]),
+                    tle_cleaner(tleLines[i + 2]),
+                  ];
+                  if (triplet[1] && triplet[2]) {
+                    tleTriplets.push(triplet);
+                  }
+                }
+              }
+              setTles(tleTriplets);
+            }
+          }
+        } catch (fallbackError) {
+          console.error('Fallback also failed:', fallbackError);
+        }
       }
     };
 

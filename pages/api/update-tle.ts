@@ -1,7 +1,7 @@
 import { NextApiRequest, NextApiResponse } from 'next';
+import { put } from '@vercel/blob';
 import fs from 'fs';
 import path from 'path';
-// import { redirect } from 'next/dist/server/api-utils';
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
     // Only allow POST requests
@@ -87,11 +87,30 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       throw new Error('Received empty TLE data');
     }
     
-    // Write to the public directory
-    const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
-    fs.writeFileSync(filePath, tleData);
+    // Store TLE data using Vercel Blob (for Vercel deployment) or local file (for local development)
+    let blobUrl = '';
+    
+    if (process.env.VERCEL) {
+      // Running on Vercel - use blob storage
+      console.log('Storing TLE data in Vercel Blob...');
+      const blob = await put('new_tle.txt', tleData, {
+        access: 'public',
+        contentType: 'text/plain',
+      });
+      blobUrl = blob.url;
+      console.log('TLE data stored at:', blobUrl);
+    } else {
+      // Running locally - use file system
+      console.log('Storing TLE data in local file...');
+      const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
+      fs.writeFileSync(filePath, tleData);
+    }
 
-    res.status(200).json({ message: 'TLE file updated successfully' });
+    res.status(200).json({ 
+      message: 'TLE file updated successfully',
+      blobUrl: blobUrl || undefined,
+      isVercel: !!process.env.VERCEL
+    });
   } catch (error) {
     console.error('Error updating TLE file:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
