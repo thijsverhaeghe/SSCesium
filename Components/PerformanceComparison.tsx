@@ -201,18 +201,37 @@ export const PerformanceComparison: React.FunctionComponent<{
       const result = await response.json();
 
       if (response.ok) {
-        const storageType = result.isVercel ? 'Vercel Blob' : 'local file';
-        setUpdateStatus(`TLE data updated successfully in ${storageType}!`);
+        setUpdateStatus(result.message);
         
-        // Log blob URL if available
-        if (result.blobUrl) {
-          console.log('TLE data stored at blob URL:', result.blobUrl);
+        // Log additional info
+        console.log('Update result:', {
+          storageType: result.storageType,
+          blobUrl: result.blobUrl,
+          hasVercelBlob: result.hasVercelBlob,
+          note: result.note
+        });
+        
+        // Show additional note if available
+        if (result.note) {
+          setTimeout(() => {
+            setUpdateStatus(result.note);
+          }, 2000);
+          
+          setTimeout(() => {
+            setUpdateStatus('');
+          }, 8000);
+        } else {
+          // Only reload if we have actual persistent storage
+          if (result.blobUrl || !result.isVercel) {
+            setTimeout(() => {
+              window.location.reload();
+            }, 2000);
+          } else {
+            setTimeout(() => {
+              setUpdateStatus('');
+            }, 5000);
+          }
         }
-        
-        // Reload the page to use new TLE data
-        setTimeout(() => {
-          window.location.reload();
-        }, 2000);
       } else {
         const errorMsg = result.error ? `${result.message}: ${result.error}` : result.message;
         setUpdateStatus(`Error: ${errorMsg}`);
