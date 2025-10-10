@@ -90,26 +90,40 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     // Store TLE data using Vercel Blob (for Vercel deployment) or local file (for local development)
     let blobUrl = '';
     
-    if (process.env.VERCEL) {
-      // Running on Vercel - use blob storage
+    // Check if we have Vercel Blob token available
+    const hasVercelBlob = process.env.VERCEL && process.env.BLOB_READ_WRITE_TOKEN;
+    
+    // Temporary: Force disable blob storage for testing
+    // const hasVercelBlob = false;
+    
+    if (hasVercelBlob) {
+      // Running on Vercel with blob storage available
       console.log('Storing TLE data in Vercel Blob...');
-      const blob = await put('new_tle.txt', tleData, {
-        access: 'public',
-        contentType: 'text/plain',
-      });
-      blobUrl = blob.url;
-      console.log('TLE data stored at:', blobUrl);
+      try {
+        const blob = await put('new_tle.txt', tleData, {
+          access: 'public',
+          contentType: 'text/plain',
+        });
+        blobUrl = blob.url;
+        console.log('TLE data stored at:', blobUrl);
+      } catch (blobError) {
+        console.error('Failed to store in Vercel Blob:', blobError);
+        throw new Error('Failed to store TLE data in Vercel Blob');
+      }
     } else {
-      // Running locally - use file system
+      // Running locally or Vercel without blob token - use file system
       console.log('Storing TLE data in local file...');
       const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
       fs.writeFileSync(filePath, tleData);
+      console.log('TLE data stored in local file:', filePath);
     }
 
     res.status(200).json({ 
       message: 'TLE file updated successfully',
       blobUrl: blobUrl || undefined,
-      isVercel: !!process.env.VERCEL
+      isVercel: !!process.env.VERCEL,
+      hasVercelBlob: hasVercelBlob,
+      storageType: hasVercelBlob ? 'Vercel Blob' : 'local file'
     });
   } catch (error) {
     console.error('Error updating TLE file:', error);
