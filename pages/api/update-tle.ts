@@ -1,5 +1,4 @@
 import { NextApiRequest, NextApiResponse } from 'next';
-import { put } from '@vercel/blob';
 import fs from 'fs';
 import path from 'path';
 
@@ -10,8 +9,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         return;
     }
 
-    console.log('Request body:', req.body);
     const { username, password } = req.body;
+    
+    console.log('Request body:', { username, password: password ? '[HIDDEN]' : 'missing' });
 
     if (!username || !password) {
         console.log('Missing credentials:', { username: !!username, password: !!password });
@@ -19,149 +19,155 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         return;
     }
 
-  try {
-    console.log('Attempting to fetch TLE data with credentials...');
+    // Check environment variables for debugging
+    const isVercel = process.env.VERCEL === '1';
+    const hasBlobToken = !!process.env.BLOB_READ_WRITE_TOKEN;
     
-    // First, login and capture the session cookies
+    console.log('Environment check:', {
+        isVercel,
+        hasBlobToken,
+        nodeEnv: process.env.NODE_ENV,
+        vercelEnv: process.env.VERCEL_ENV
+    });
+
+  try {
+    // Login to Space-Track
+    console.log('Logging into Space-Track...');
     const loginResponse = await fetch('https://www.space-track.org/ajaxauth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'Mozilla/5.0 (compatible; TLE-Updater/1.0)'
-        },
-        body: `identity=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: `identity=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`,
     });
 
     console.log('Login response status:', loginResponse.status);
-
+    
     if (!loginResponse.ok) {
       throw new Error(`Login failed with status: ${loginResponse.status}`);
     }
 
-    // Extract and parse cookies from the login response
-    const setCookieHeader = loginResponse.headers.get('set-cookie');
-    console.log('Set-Cookie header:', setCookieHeader);
-    
-    if (!setCookieHeader) {
-      throw new Error('No set-cookie header received from login');
+    // Extract cookies from login response
+    const cookies = loginResponse.headers.get('set-cookie');
+    if (!cookies) {
+      throw new Error('No authentication cookies received from login');
     }
-    
-    // Parse cookies into a single cookie string
-    const cookies = setCookieHeader
-      .split(',')
-      .map((cookie: string) => cookie.split(';')[0].trim())
-      .join('; ');
-    
-    console.log('Parsed cookies:', cookies);
 
-    // Now use the authenticated session to fetch TLE data
-    const queryUrl = `https://www.space-track.org/basicspacedata/query/class/gp/decay_date/null-val/epoch/%3Enow-30/orderby/norad_cat_id/format/3le`;
+    console.log('Cookies received, fetching TLE data...');
+
+    // Fetch TLE data using the exact URL that works in browser
+    const tleUrl = 'https://www.space-track.org/basicspacedata/query/class/gp/decay_date/null-val/epoch/%3Enow-30/orderby/norad_cat_id/format/3le';
     
-    console.log('Trying query URL with cookies:', queryUrl);
-    
-    const tleResponse = await fetch(queryUrl, {
-      method: 'GET',  // Change to GET since we're using cookies now
+    const tleResponse = await fetch(tleUrl, {
+      method: 'GET',
       headers: {
         'Cookie': cookies,
-        'User-Agent': 'Mozilla/5.0 (compatible; TLE-Updater/1.0)'
-      }
+      },
     });
 
     console.log('TLE Response status:', tleResponse.status);
-
+    
     if (!tleResponse.ok) {
-      throw new Error(`Failed to fetch TLE data with status: ${tleResponse.status}`);
+      throw new Error(`Failed to fetch TLE data. Status: ${tleResponse.status}`);
     }
 
     const tleData = await tleResponse.text();
     console.log('TLE data length:', tleData.length);
-    console.log('TLE data preview:', tleData.substring(0, 200));
+    console.log('TLE data preview:', tleData.substring(0, 200) + '...');
 
-    // Check if we got actual TLE data or an error page
-    if (tleData.includes('<!DOCTYPE html>') || tleData.includes('<html') || tleData.includes('error')) {
-      throw new Error('Received HTML response instead of TLE data - authentication may have failed');
+    if (!tleData || tleData.length < 100) {
+      throw new Error('Received empty or invalid TLE data');
     }
 
-    // Check if we got empty data
-    if (tleData.trim().length === 0) {
-      throw new Error('Received empty TLE data');
-    }
-    
-    // Store TLE data using Vercel Blob (for Vercel deployment) or local file (for local development)
-    let blobUrl = '';
-    
-    // Check if we have Vercel Blob token available
-    const hasVercelBlob = process.env.VERCEL && process.env.BLOB_READ_WRITE_TOKEN;
-    
-    // Temporary: Force disable blob storage for testing
-    // const hasVercelBlob = false;
-    
-    if (hasVercelBlob) {
-      // Running on Vercel with blob storage available
-      console.log('Storing TLE data in Vercel Blob...');
-      console.log('Blob token available:', !!process.env.BLOB_READ_WRITE_TOKEN);
-      console.log('TLE data size:', tleData.length);
-      
+    let storageResult = null;
+    let storageType = 'unknown';
+
+    // Try Vercel Blob storage if available
+    if (isVercel && hasBlobToken) {
+      console.log('Attempting Vercel Blob storage...');
       try {
-        const blob = await put('new_tle.txt', tleData, {
+        const { put } = await import('@vercel/blob');
+        
+        // Add timestamp to make filename unique and avoid caching issues
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const filename = `tle-data-${timestamp}.txt`;
+        
+        console.log('Storing to blob with filename:', filename);
+        
+        const blob = await put(filename, tleData, {
           access: 'public',
           contentType: 'text/plain',
         });
-        blobUrl = blob.url;
-        console.log('TLE data stored at:', blobUrl);
-      } catch (blobError) {
-        console.error('Detailed blob error:', {
-          error: blobError,
-          message: blobError instanceof Error ? blobError.message : 'Unknown error',
-          stack: blobError instanceof Error ? blobError.stack : undefined,
-          tokenPresent: !!process.env.BLOB_READ_WRITE_TOKEN,
-          vercelEnv: !!process.env.VERCEL
+        
+        console.log('Blob storage successful:', {
+          url: blob.url,
+          pathname: blob.pathname,
+          contentType: blob.contentType
         });
         
-        // Instead of throwing, let's try a different approach on Vercel
-        console.log('Blob storage failed, but this is expected without proper Blob setup');
-        console.log('TLE data will be available via the existing static files as fallback');
+        storageResult = {
+          blobUrl: blob.url,
+          pathname: blob.pathname,
+          contentType: blob.contentType
+        };
+        storageType = 'vercel-blob';
         
-        // Don't throw error - let the update "succeed" but inform the user
-        blobUrl = 'fallback-mode';
+        // Also store the latest blob URL in a predictable location
+        const latestBlob = await put('latest-tle.txt', tleData, {
+          access: 'public',
+          contentType: 'text/plain',
+        });
+        
+        console.log('Latest TLE blob URL:', latestBlob.url);
+        
+      } catch (blobError) {
+        console.error('Vercel Blob storage failed:', blobError);
+        console.error('Blob error details:', {
+          message: blobError instanceof Error ? blobError.message : 'Unknown error',
+          name: blobError instanceof Error ? blobError.name : 'Unknown',
+          stack: blobError instanceof Error ? blobError.stack : 'No stack trace'
+        });
+        // Continue to try local storage instead of failing
       }
-    } else if (process.env.VERCEL) {
-      // Running on Vercel but no blob storage - this is expected
-      console.log('Running on Vercel without blob storage - using fallback mode');
-      console.log('TLE updates will not persist, but existing TLE files will be used');
-      blobUrl = 'vercel-no-blob';
-    } else {
-      // Running locally - use file system
-      console.log('Storing TLE data in local file...');
-      const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
-      fs.writeFileSync(filePath, tleData);
-      console.log('TLE data stored in local file:', filePath);
     }
 
-    // Determine the actual storage type and message
-    let actualStorageType = 'local file';
-    let message = 'TLE file updated successfully';
-    
-    if (blobUrl && blobUrl.startsWith('http')) {
-      actualStorageType = 'Vercel Blob';
-      message = 'TLE data stored in Vercel Blob storage';
-    } else if (blobUrl === 'fallback-mode') {
-      actualStorageType = 'fallback mode';
-      message = 'TLE data fetched successfully. Note: Updates require Vercel Blob storage setup.';
-    } else if (blobUrl === 'vercel-no-blob') {
-      actualStorageType = 'Vercel (no persistent storage)';
-      message = 'TLE data fetched successfully. Note: Set up Vercel Blob storage for persistent updates.';
+    // Fallback to local file storage if blob failed or not available
+    if (!storageResult && !isVercel) {
+      console.log('Using local file storage...');
+      try {
+        const filePath = path.join(process.cwd(), 'public', 'new_tle.txt');
+        fs.writeFileSync(filePath, tleData);
+        console.log('Local file storage successful');
+        storageType = 'local-file';
+      } catch (fileError) {
+        console.error('Local file storage failed:', fileError);
+        throw new Error(`Failed to save TLE data locally: ${fileError instanceof Error ? fileError.message : 'Unknown error'}`);
+      }
     }
 
-    res.status(200).json({ 
-      message: message,
-      blobUrl: blobUrl && blobUrl.startsWith('http') ? blobUrl : undefined,
-      isVercel: !!process.env.VERCEL,
-      hasVercelBlob: hasVercelBlob,
-      storageType: actualStorageType,
-      note: blobUrl === 'fallback-mode' || blobUrl === 'vercel-no-blob' ? 
-        'To enable persistent TLE updates on Vercel, set up Vercel Blob storage in your project dashboard.' : undefined
-    });
+    // Prepare response based on storage outcome
+    const response: any = {
+      message: `TLE data fetched successfully (${tleData.length} characters)`,
+      dataLength: tleData.length,
+      storageType,
+      isVercel,
+      hasVercelBlob: hasBlobToken,
+      timestamp: new Date().toISOString()
+    };
+
+    if (storageResult) {
+      response.blobUrl = storageResult.blobUrl;
+      response.message = `TLE data updated successfully using ${storageType}`;
+    } else if (isVercel && !hasBlobToken) {
+      response.message = 'TLE data fetched successfully';
+      response.note = 'Note: Set up Vercel Blob storage for persistent updates.';
+    } else if (isVercel && hasBlobToken) {
+      response.message = 'TLE data fetched but blob storage failed';
+      response.note = 'Check console for blob storage error details.';
+    }
+
+    console.log('Sending response:', response);
+    res.status(200).json(response);
   } catch (error) {
     console.error('Error updating TLE file:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';

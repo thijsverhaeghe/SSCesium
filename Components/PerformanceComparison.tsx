@@ -203,28 +203,37 @@ export const PerformanceComparison: React.FunctionComponent<{
       if (response.ok) {
         setUpdateStatus(result.message);
         
-        // Log additional info
-        console.log('Update result:', {
-          storageType: result.storageType,
-          blobUrl: result.blobUrl,
-          hasVercelBlob: result.hasVercelBlob,
-          note: result.note
-        });
+        // Enhanced logging for debugging
+        console.log('Full update result:', result);
         
-        // Show additional note if available
+        // Show detailed status information
+        const statusDetails = [
+          `Storage: ${result.storageType || 'unknown'}`,
+          `Environment: ${result.isVercel ? 'Vercel' : 'Local'}`,
+          `Blob Available: ${result.hasVercelBlob ? 'Yes' : 'No'}`,
+          `Data Size: ${result.dataLength} chars`,
+          result.blobUrl ? `Blob URL: ${result.blobUrl.substring(0, 50)}...` : null
+        ].filter(Boolean).join(' | ');
+        
+        console.log('Status details:', statusDetails);
+        
+        // Show result message with more context
         if (result.note) {
           setTimeout(() => {
-            setUpdateStatus(result.note);
+            setUpdateStatus(`${result.message} - ${result.note}`);
           }, 2000);
           
           setTimeout(() => {
             setUpdateStatus('');
-          }, 8000);
+          }, 10000); // Show longer for important notes
         } else {
-          // Only reload if we have actual persistent storage
-          if (result.blobUrl || !result.isVercel) {
+          // Only reload if we have successful persistent storage
+          if (result.storageType === 'vercel-blob' || result.storageType === 'local-file') {
             setTimeout(() => {
-              window.location.reload();
+              setUpdateStatus('Update complete. Reloading...');
+              setTimeout(() => {
+                window.location.reload();
+              }, 1000);
             }, 2000);
           } else {
             setTimeout(() => {
@@ -233,17 +242,21 @@ export const PerformanceComparison: React.FunctionComponent<{
           }
         }
       } else {
-        const errorMsg = result.error ? `${result.message}: ${result.error}` : result.message;
+        const errorMsg = result.error ? `${result.message || 'Update failed'}: ${result.error}` : result.message || 'Update failed';
         setUpdateStatus(`Error: ${errorMsg}`);
-        console.error('API Error:', result);
+        console.error('API Error Response:', result);
       }
     } catch (error) {
-      setUpdateStatus('Failed to update TLE data');
-      console.error('Update error:', error);
+      setUpdateStatus('Network error: Failed to update TLE data');
+      console.error('Network/Fetch error:', error);
     } finally {
       setIsUpdating(false);
-      // Clear status after 5 seconds
-      setTimeout(() => setUpdateStatus(''), 5000);
+      // Clear status after 8 seconds for error messages
+      setTimeout(() => {
+        if (updateStatus.includes('Error') || updateStatus.includes('Failed')) {
+          setUpdateStatus('');
+        }
+      }, 8000);
     }
   };
 
@@ -375,6 +388,11 @@ export const PerformanceComparison: React.FunctionComponent<{
             placeholder="Space-Track Username"
             value={username}
             onChange={e => setUsername(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && username && password && !isUpdating) {
+                handleUpdateTLE();
+              }
+            }}
             style={{
               padding: "6px",
               borderRadius: "4px",
@@ -388,6 +406,11 @@ export const PerformanceComparison: React.FunctionComponent<{
             placeholder="Space-Track Password"
             value={password}
             onChange={e => setPassword(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && username && password && !isUpdating) {
+                handleUpdateTLE();
+              }
+            }}
             style={{
               padding: "6px",
               borderRadius: "4px",
