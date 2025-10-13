@@ -31,7 +31,7 @@ export const PerformanceComparison: React.FunctionComponent<{
 }> = ({ TLEs }) => {
   const [CesiumJs, setCesiumJs] = React.useState<CesiumType | null>(null);
   const [selectedComponent, setSelectedComponent] =
-    React.useState<ComponentType>("CPU");
+    React.useState<ComponentType>("GPU");
   const [stats, setStats] = React.useState<PerformanceStats>({
     fps: 0,
     avgFrameTime: 0,
