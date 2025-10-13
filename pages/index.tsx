@@ -16,9 +16,9 @@ type Props = {
 export const Home: NextPage<
   InferGetServerSidePropsType<typeof getServerSideProps>
 > = ({ ssrTles }) => {
-  const websiteTitle = "SSC - Satellites";
+  const websiteTitle = "SSC - Satellite Tracker";
   const websiteDescription =
-    "3d satellite visualization using sgp4.gl, CesiumJs, and Next.js";
+    "Interactive 3D satellite visualization with CesiumJS and SGP4. Fetch fresh Space‑Track TLEs, and track orbits in real time.";
 
   const [tles, setTles] = useState<TLE[]>([]);
 
