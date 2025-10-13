@@ -25,14 +25,16 @@ export const Home: NextPage<
   useEffect(() => {
     const fetchTLEs = async () => {
       try {
-        // Try to fetch from the new API endpoint first
-        const res = await fetch("/api/get-tle");
+        // Prefer URL mode to avoid large JSON payloads in API responses
+        const res = await fetch("/api/get-tle?mode=url");
         const result = await res.json();
 
-        if (result.success && result.data) {
-          const tleData = result.data;
-          console.log(`Loaded TLE data (${result.length} chars) from ${result.isVercel ? 'Vercel Blob' : 'local file'}`);
-          
+        if (result.success && result.url) {
+          const fileResp = await fetch(result.url);
+          if (!fileResp.ok) throw new Error(`Failed to download TLE from ${result.url}`);
+          const tleData = await fileResp.text();
+          console.log(`Loaded TLE from ${result.source || 'unknown'} (${tleData.length} chars)`);
+
           const tleLines = tleData.split(/\r?\n/);
           const tleTriplets: TLE[] = [];
           for (let i = 0; i < tleLines.length; i += 3) {
@@ -49,7 +51,7 @@ export const Home: NextPage<
           }
           setTles(tleTriplets);
         } else {
-          throw new Error(result.message || 'Failed to fetch TLE data');
+          throw new Error(result.message || 'Failed to fetch TLE URL');
         }
       } catch (error) {
         console.error('Error fetching TLEs from API:', error);

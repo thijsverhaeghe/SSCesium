@@ -2,6 +2,17 @@ import { NextApiRequest, NextApiResponse } from 'next';
 import fs from 'fs';
 import path from 'path';
 
+function buildCookieHeaderFromSetCookie(setCookieHeader: string | null): string | null {
+  if (!setCookieHeader) return null;
+  // Split on commas that start a new cookie: ,<space>Name=
+  const parts = setCookieHeader.split(/,(?=\s*[^=;,:\s]+=[^;,:\s]+)/g);
+  const nameValuePairs = parts
+    .map(p => p.trim())
+    .map(cookieStr => cookieStr.split(';')[0]) // take only "name=value"
+    .filter(Boolean);
+  return nameValuePairs.length ? nameValuePairs.join('; ') : null;
+}
+
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
     // Only allow POST requests
     if (req.method !== 'POST') {
@@ -9,14 +20,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         return;
     }
 
-    const { username, password } = req.body;
-    
-    console.log('Request body:', { username, password: password ? '[HIDDEN]' : 'missing' });
-
+    // Require per-user credentials from request body
+    const username = (req.body?.username as string | undefined) || '';
+    const password = (req.body?.password as string | undefined) || '';
     if (!username || !password) {
-        console.log('Missing credentials:', { username: !!username, password: !!password });
-        res.status(400).json({ message: 'Username and password are required' });
-        return;
+      res.status(400).json({ message: 'Username and password are required' });
+      return;
+    }
+
+    // Optional: guard updates with an app-level token
+    const requiredToken = process.env.APP_UPDATE_TOKEN;
+    const providedToken = (req.headers['x-update-token'] || req.headers['X-Update-Token']) as string | undefined;
+    if (requiredToken && providedToken !== requiredToken) {
+      res.status(403).json({ message: 'Forbidden: invalid update token' });
+      return;
     }
 
     // Check environment variables for debugging
@@ -48,8 +65,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
 
     // Extract cookies from login response
-    const cookies = loginResponse.headers.get('set-cookie');
-    if (!cookies) {
+    const setCookieHeader = loginResponse.headers.get('set-cookie');
+    const cookieHeader = buildCookieHeaderFromSetCookie(setCookieHeader);
+    if (!cookieHeader) {
       throw new Error('No authentication cookies received from login');
     }
 
@@ -61,7 +79,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const tleResponse = await fetch(tleUrl, {
       method: 'GET',
       headers: {
-        'Cookie': cookies,
+        'Cookie': cookieHeader,
       },
     });
 
@@ -79,47 +97,35 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       throw new Error('Received empty or invalid TLE data');
     }
 
-    let storageResult = null;
-    let storageType = 'unknown';
+  let storageResult: { blobUrl: string; pathname?: string; contentType?: string } | null = null;
+  let storageType = 'unknown';
 
     // Try Vercel Blob storage if available
     if (isVercel && hasBlobToken) {
       console.log('Attempting Vercel Blob storage...');
       try {
         const { put } = await import('@vercel/blob');
-        
-        // Add timestamp to make filename unique and avoid caching issues
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const filename = `tle-data-${timestamp}.txt`;
-        
-        console.log('Storing to blob with filename:', filename);
-        
-        const blob = await put(filename, tleData, {
+
+        // 1) Write a canonical, shared path that all readers will fetch
+        const latestPath = 'tle/latest.txt';
+        const latest = await put(latestPath, tleData, {
           access: 'public',
           contentType: 'text/plain',
+          addRandomSuffix: false,
         });
-        
-        console.log('Blob storage successful:', {
-          url: blob.url,
-          pathname: blob.pathname,
-          contentType: blob.contentType
-        });
-        
-        storageResult = {
-          blobUrl: blob.url,
-          pathname: blob.pathname,
-          contentType: blob.contentType
-        };
+        console.log('Latest TLE written:', { url: latest.url, pathname: latest.pathname });
+        storageResult = { blobUrl: latest.url, pathname: latest.pathname, contentType: latest.contentType };
         storageType = 'vercel-blob';
-        
-        // Also store the latest blob URL in a predictable location
-        const latestBlob = await put('latest-tle.txt', tleData, {
+
+        // 2) Optionally append to a timestamped history
+        const historyPath = `tle/history/tle-${timestamp}.txt`;
+        const history = await put(historyPath, tleData, {
           access: 'public',
           contentType: 'text/plain',
+          addRandomSuffix: false,
         });
-        
-        console.log('Latest TLE blob URL:', latestBlob.url);
-        
+        console.log('History TLE written:', { url: history.url, pathname: history.pathname });
       } catch (blobError) {
         console.error('Vercel Blob storage failed:', blobError);
         console.error('Blob error details:', {

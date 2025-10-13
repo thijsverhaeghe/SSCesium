@@ -150,6 +150,11 @@ export const CesiumComponent: React.FC<{
     const boot = async () => {
       if (isLoadedRef.current || !cesiumViewer.current || !TLEs.length) return;
 
+      // Ensure the component is marked alive when (re)booting after deps change
+      // This fixes the case where the effect re-runs (e.g., TLEs load later)
+      // and a previous cleanup set the flag to false.
+      isComponentAliveRef.current = true;
+
       // Try WebGPU first, then WebGL fallback
       try {
         await wasmInit();
@@ -405,8 +410,15 @@ export const CesiumComponent: React.FC<{
 
     boot();
 
+    // Do not tear down on dependency changes; only on unmount.
+    // Cleanup is handled in a separate unmount-only effect below.
+    return undefined;
+  }, [CesiumJs, TLEs]);
+
+  // Unmount-only cleanup to release GPU resources safely
+  React.useEffect(() => {
     return () => {
-      // Cleanup
+      // Mark component as not alive so background loops stop
       isComponentAliveRef.current = false;
       try {
         if (
@@ -434,7 +446,7 @@ export const CesiumComponent: React.FC<{
         console.error("GPU cleanup error", e);
       }
     };
-  }, [CesiumJs, TLEs]);
+  }, []);
 
   return (
     <div
