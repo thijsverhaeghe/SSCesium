@@ -124,6 +124,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           access: 'public',
           contentType: 'text/plain',
           addRandomSuffix: false,
+          allowOverwrite: true,
         });
         console.log('History TLE written:', { url: history.url, pathname: history.pathname });
       } catch (blobError) {
@@ -163,36 +164,17 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     if (storageResult) {
       response.blobUrl = storageResult.blobUrl;
-      // Allow overwrite or add random suffix if blob already exists
-      if (storageResult.exists) {
-        response.blobUrl = await overwriteBlob(storageResult.blobUrl, { allowOverwrite: true });
-      } else {
-        response.blobUrl = await uploadBlob(data, { addRandomSuffix: true });
-      }
+      // The Vercel Blob API does not provide an 'exists' property. If we reach here, the blob was written or updated.
+      // If you want to always overwrite, set allowOverwrite: true in the put() call above.
     } else if (isVercel && !hasBlobToken) {
       response.message = 'TLE data fetched successfully';
       response.note = 'Note: Set up Vercel Blob storage for persistent updates.';
     } else if (isVercel && hasBlobToken) {
       response.message = 'TLE data fetched but blob storage failed';
       response.note = 'Check console for blob storage error details.';
-    } else if (storageResult && storageResult.blobExists) {
-      response.message = 'This blob already exists, use allowOverwrite: true if you want to overwrite it. Or addRandomSuffix: true to generate a unique filename.';
-      response.note = 'Read more about this error in our documentation: https://vercel.link/blob-allow-overwrite';
     }
 
-    // Check if the blob already exists
-    if (storageResult && storageResult.blobUrl) {
-        // Use allowOverwrite to overwrite or addRandomSuffix for a unique filename
-        const options = { allowOverwrite: true, addRandomSuffix: true }; // Change this as needed
-        response.blobUrl = storageResult.blobUrl;
-        console.log('Blob already exists. Options:', options);
-    } else if (isVercel && !hasBlobToken) {
-        // Handle case when not authenticated
-        console.log('Not authenticated to access blob storage.');
-    } else if (isVercel && hasBlobToken) {
-        // Handle case when authenticated
-        console.log('Authenticated to access blob storage.');
-    }
+    // No need to check for blob existence here; handled above.
 
     console.log('Sending response:', response);
     res.status(200).json(response);
