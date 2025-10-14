@@ -113,6 +113,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           access: 'public',
           contentType: 'text/plain',
           addRandomSuffix: false,
+          allowOverwrite: true,
         });
         console.log('Latest TLE written:', { url: latest.url, pathname: latest.pathname });
         storageResult = { blobUrl: latest.url, pathname: latest.pathname, contentType: latest.contentType };
