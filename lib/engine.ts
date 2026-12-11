@@ -1,0 +1,1241 @@
+// SceneEngine: owns the Cesium viewer and everything drawn in it.
+//
+// Data flow per frame:
+//   runLoop()     async, between frames: GPU-propagates the sensor epochs
+//                 (fixed cadence, within a time budget) and then the display
+//                 epoch, at most once per rendered frame.
+//   preRender     copies the latest display positions into the point
+//                 collection (TEME, rotated to Earth-fixed by modelMatrix),
+//                 applies colour changes and updates selection / ellipsoids.
+//
+// React talks to the engine through setters and polls getSnapshot().
+
+import * as Cesium from "cesium";
+import { DEG, GroundSite, enuBasis, gmst, nextDarkTime, sunElevationAt } from "./astro";
+import type { Catalog, SpaceObject } from "./catalog";
+import {
+  ColorMode,
+  DETECTED_NOW,
+  OBSERVED,
+  REGIME_COLORS,
+  UNOBSERVED,
+  baseColor,
+  hexToRgba,
+  pack,
+  sigmaColor,
+  unpack,
+} from "./colors";
+import { eigenSym3, positionCovarianceAfter } from "./od";
+import type { BackendPreference, Propagator } from "./propagator";
+import { SensorConfig, SensorSimulation } from "./sensor";
+
+export type OrbitMode = "none" | "selected" | "filtered" | "observed";
+export type EllipsoidMode = "off" | "selected" | "recent";
+export type SkyMode = "realistic" | "default" | "off";
+export type BaseMap = "tiles" | "natural" | "ion";
+
+export interface DisplaySettings {
+  dotSize: number;
+  colorMode: ColorMode;
+  topCountries: string[];
+  orbitMode: OrbitMode;
+  lighting: boolean;
+  sky: SkyMode;
+  baseMap: BaseMap;
+  mapBrightness: number;
+}
+
+export interface SensorDisplaySettings {
+  showFor: boolean;
+  forRangeKm: number;
+  showRings: boolean;
+  ellipsoidMode: EllipsoidMode;
+  ellipsoidScale: number;
+  ellipsoidSigma: number;
+}
+
+export interface SelectedDetails {
+  index: number;
+  altitudeKm: number;
+  latDeg: number;
+  lonDeg: number;
+  speedKmS: number;
+  rangeKm: number;
+  elevationDeg: number;
+  sunlit: boolean;
+  phaseDeg: number;
+  magnitude: number;
+  observed: boolean;
+  detectedNow: boolean;
+  detections: number;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  sigmaKm: number;
+}
+
+export interface EngineSnapshot {
+  ready: boolean;
+  backend: string;
+  objects: number;
+  shown: number;
+  fps: number;
+  propMs: number;
+  simMs: number;
+  multiplier: number;
+  playing: boolean;
+  sensor: {
+    active: boolean;
+    running: boolean;
+    odEnabled: boolean;
+    observed: number;
+    detectedNow: number;
+    siteSunElevationDeg: number;
+    siteDark: boolean;
+    coverage: number; // fraction of simulated time actually sampled
+    lagS: number;
+    epochs: number;
+    startedMs: number;
+    medianSigmaKm: number;
+  };
+  selected: SelectedDetails | null;
+}
+
+const MAX_ORBITS = 300;
+const MAX_ELLIPSOIDS = 100;
+const ORBIT_SAMPLES = 180;
+const MAX_EPOCHS_PER_BATCH = 8; // sensor epochs propagated per loop iteration
+const MAX_LAG_MS = 10 * 60 * 1000; // beyond this, skip ahead (gap)
+const SIGMA_CHUNK = 4000; // objects re-coloured by uncertainty per frame
+
+const ALT_RINGS: { km: number; label: string }[] = [
+  { km: 550, label: "550 km" },
+  { km: 1200, label: "1,200 km" },
+  { km: 20200, label: "GNSS 20,200 km" },
+  { km: 35786, label: "GEO 35,786 km" },
+];
+
+const C_ACCENT = Cesium.Color.fromCssColorString("#4cc9f0");
+const C_SELECT = Cesium.Color.fromCssColorString("#7df9ff");
+const KEY_UNOBSERVED = pack(UNOBSERVED);
+const KEY_OBSERVED = pack(OBSERVED);
+const KEY_DETECTED = pack(DETECTED_NOW);
+
+export interface EngineOptions {
+  tilesUrl?: string;
+  ionToken?: string;
+  onSelect?: (index: number | null) => void;
+  onHover?: (index: number | null, x: number, y: number) => void;
+}
+
+export class SceneEngine {
+  readonly viewer: Cesium.Viewer;
+  private readonly opts: EngineOptions;
+  private destroyed = false;
+
+  private objects: SpaceObject[] = [];
+  private prop: Propagator | null = null;
+  sensor: SensorSimulation | null = null;
+  private n = 0;
+
+  // Points
+  private points: Cesium.PointPrimitiveCollection;
+  private pointList: Cesium.PointPrimitive[] = [];
+  private filterMask = new Uint8Array(0);
+  private filtered: number[] = [];
+  private valid = new Uint8Array(0);
+  private shown = new Uint8Array(0);
+  private shownCount = 0;
+  private colorKey = new Uint32Array(0);
+  private baseKey = new Uint32Array(0);
+  private sigmaKey = new Uint32Array(0);
+  private sizeKey = new Float32Array(0);
+  private dirtyColors: number[] = [];
+  private allColorsDirty = false;
+  private sigmaCursor = 0;
+
+  // Display epoch
+  private displayPV: Float32Array | null = null;
+  private displayMs = 0;
+  private positionsDirty = false;
+  private readonly temeToFixed = Cesium.Matrix4.clone(Cesium.Matrix4.IDENTITY);
+  private rotC = 1;
+  private rotS = 0;
+
+  // Settings
+  private display: DisplaySettings = {
+    dotSize: 2,
+    colorMode: "uniform",
+    topCountries: [],
+    orbitMode: "selected",
+    lighting: true,
+    sky: "realistic",
+    baseMap: "ion",
+    mapBrightness: 1,
+  };
+  private baseMapKind: BaseMap | null = null;
+  private ionFailed = false;
+  private sensorDisplay: SensorDisplaySettings = {
+    showFor: true,
+    forRangeKm: 6000,
+    showRings: true,
+    ellipsoidMode: "selected",
+    ellipsoidScale: 50,
+    ellipsoidSigma: 3,
+  };
+
+  // Sensor loop
+  private sensorActive = false;
+  private sensorRunning = false;
+  private nextObsMs = 0;
+  private sensorStartedMs = 0;
+  private sampledMs = 0;
+  private skippedMs = 0;
+  private epochs = 0;
+  private lagMs = 0;
+
+  // Selection & overlays
+  private selected: number | null = null;
+  private follow = false;
+  private followEntity: Cesium.Entity;
+  private selPoints: Cesium.PointPrimitiveCollection;
+  private selMarker: Cesium.PointPrimitive;
+  private selLabels: Cesium.LabelCollection;
+  private selLabel: Cesium.Label;
+  private orbits: Cesium.PolylineCollection;
+  private orbitIds: number[] = [];
+  private orbitTimeMs = 0;
+  private orbitTimeWall = 0;
+  private orbitsDirty = true;
+  private ellipsoids: Cesium.Primitive[] = [];
+  private ellipsoidIds: number[] = [];
+  private ellipsoidListTime = 0;
+  private forEntities: Cesium.Entity[] = [];
+  private forLines: Cesium.PolylineCollection;
+  private forLabels: Cesium.LabelCollection;
+  private ground: GroundSite | null = null;
+
+  // Pumping & stats
+  private pumping = false;
+  private loopStarted = false;
+  private frameWaiters: (() => void)[] = [];
+  private frames = 0;
+  private fpsWindowStart = performance.now();
+  private fps = 0;
+  private propMs = 0;
+  private handler: Cesium.ScreenSpaceEventHandler;
+  private lastHover = 0;
+  private skyBoxes: Partial<Record<SkyMode, Cesium.SkyBox>> = {};
+
+  constructor(container: HTMLElement, opts: EngineOptions) {
+    this.opts = opts;
+    if (opts.ionToken) Cesium.Ion.defaultAccessToken = opts.ionToken;
+
+    // Satellite imagery (Cesium ion) by default; Natural Earth without a token.
+    this.baseMapKind = this.availableBaseMaps.includes(this.display.baseMap) ? this.display.baseMap : "natural";
+    const baseLayer = this.makeBaseLayer(this.baseMapKind);
+    baseLayer.brightness = this.display.mapBrightness;
+
+    this.viewer = new Cesium.Viewer(container, {
+      animation: false,
+      timeline: false,
+      baseLayerPicker: false,
+      geocoder: false,
+      homeButton: false,
+      sceneModePicker: false,
+      navigationHelpButton: false,
+      fullscreenButton: false,
+      infoBox: false,
+      selectionIndicator: false,
+      shadows: false,
+      terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+      baseLayer,
+      skyBox: false,
+      useBrowserRecommendedResolution: true,
+      msaaSamples: 4,
+    });
+
+    const { viewer } = this;
+    const scene = viewer.scene;
+    scene.globe.enableLighting = true;
+    scene.fog.enabled = false;
+    scene.screenSpaceCameraController.minimumZoomDistance = 150_000;
+    scene.screenSpaceCameraController.maximumZoomDistance = 5e8;
+    viewer.clock.clockStep = Cesium.ClockStep.SYSTEM_CLOCK_MULTIPLIER;
+    viewer.clock.clockRange = Cesium.ClockRange.UNBOUNDED;
+    viewer.clock.multiplier = 60;
+    viewer.clock.shouldAnimate = true;
+    viewer.cesiumWidget.screenSpaceEventHandler.removeInputAction(Cesium.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+    this.applySky();
+
+    this.points = scene.primitives.add(
+      new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE_AND_TRANSLUCENT })
+    );
+    this.orbits = scene.primitives.add(new Cesium.PolylineCollection());
+    this.forLines = scene.primitives.add(new Cesium.PolylineCollection());
+    this.forLabels = scene.primitives.add(new Cesium.LabelCollection());
+    this.selPoints = scene.primitives.add(new Cesium.PointPrimitiveCollection());
+    this.selMarker = this.selPoints.add({
+      pixelSize: 16,
+      color: Cesium.Color.TRANSPARENT,
+      outlineColor: C_SELECT,
+      outlineWidth: 2,
+      show: false,
+    });
+    this.selLabels = scene.primitives.add(new Cesium.LabelCollection());
+    this.selLabel = this.selLabels.add({
+      position: Cesium.Cartesian3.ZERO,
+      text: "",
+      font: "600 13px system-ui, sans-serif",
+      fillColor: Cesium.Color.WHITE,
+      showBackground: true,
+      backgroundColor: Cesium.Color.fromCssColorString("rgba(10,16,28,0.8)"),
+      backgroundPadding: new Cesium.Cartesian2(7, 4),
+      pixelOffset: new Cesium.Cartesian2(14, -14),
+      horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+      verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+      show: false,
+    });
+
+    const followPos = new Cesium.CallbackPositionProperty(
+      (_t, result) => this.selectedFixedPosition(result),
+      false,
+      Cesium.ReferenceFrame.FIXED
+    );
+    this.followEntity = viewer.entities.add({
+      position: followPos,
+      point: { pixelSize: 1, color: Cesium.Color.TRANSPARENT },
+    });
+
+    this.handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
+    this.handler.setInputAction((e: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+      this.opts.onSelect?.(this.pickIndex(e.position));
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+    this.handler.setInputAction((e: Cesium.ScreenSpaceEventHandler.MotionEvent) => {
+      const now = performance.now();
+      if (now - this.lastHover < 90) return;
+      this.lastHover = now;
+      this.opts.onHover?.(this.pickIndex(e.endPosition), e.endPosition.x, e.endPosition.y);
+    }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+
+    scene.preRender.addEventListener(this.onPreRender);
+    scene.postRender.addEventListener(this.onPostRender);
+    this.flyHome(0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Data
+
+  setData(catalog: Catalog, propagator: Propagator, sensorConfig: SensorConfig, startMs: number) {
+    this.prop = propagator;
+    this.objects = catalog.objects;
+    this.n = catalog.objects.length;
+    const n = this.n;
+    this.points.removeAll();
+    this.pointList = new Array(n);
+    for (let i = 0; i < n; i++) {
+      this.pointList[i] = this.points.add({
+        position: Cesium.Cartesian3.ZERO,
+        pixelSize: this.display.dotSize,
+        color: Cesium.Color.WHITE,
+        id: i,
+        show: false,
+      });
+    }
+    this.filterMask = new Uint8Array(n).fill(1);
+    this.filtered = Array.from({ length: n }, (_, i) => i);
+    this.valid = new Uint8Array(n);
+    this.shown = new Uint8Array(n);
+    this.shownCount = 0;
+    this.colorKey = new Uint32Array(n);
+    this.baseKey = new Uint32Array(n);
+    this.sigmaKey = new Uint32Array(n);
+    this.sizeKey = new Float32Array(n);
+    this.sensor = new SensorSimulation(catalog.objects, sensorConfig);
+    this.ground = this.sensor.ground;
+    this.computeBaseColors();
+    this.allColorsDirty = true;
+    this.setTime(startMs);
+    this.rebuildSensorOverlay();
+    if (!this.loopStarted) {
+      this.loopStarted = true;
+      void this.runLoop();
+    }
+  }
+
+  get ready() {
+    return !!this.prop && !!this.displayPV;
+  }
+
+  // -------------------------------------------------------------------------
+  // Frame loop
+
+  private onPreRender = () => {
+    if (!this.prop || this.destroyed) return;
+    if (this.positionsDirty) this.applyPositions();
+    this.applyColors();
+    this.updateSelection();
+    this.updateOrbits();
+    this.updateEllipsoids();
+  };
+
+  private onPostRender = () => {
+    // Release the propagation loop after the frame, as a separate task: GPU
+    // work submitted from inside the render callback is read back frames later.
+    if (this.frameWaiters.length) {
+      const waiters = this.frameWaiters;
+      this.frameWaiters = [];
+      setTimeout(() => waiters.forEach((w) => w()), 0);
+    }
+    this.frames++;
+    const now = performance.now();
+    if (now - this.fpsWindowStart >= 1000) {
+      this.fps = (this.frames * 1000) / (now - this.fpsWindowStart);
+      this.frames = 0;
+      this.fpsWindowStart = now;
+    }
+  };
+
+  simMs(): number {
+    return Cesium.JulianDate.toDate(this.viewer.clock.currentTime).getTime();
+  }
+
+  private nextFrame() {
+    return new Promise<void>((resolve) => this.frameWaiters.push(resolve));
+  }
+
+  /** Propagation loop: sensor epochs within a budget, then one display epoch per frame. */
+  private async runLoop() {
+    while (!this.destroyed) {
+      const prop = this.prop;
+      if (prop) {
+        this.pumping = true;
+        try {
+          const now = this.simMs();
+          // Sensor epochs due now, plus the display epoch, in one batch.
+          const epochs = this.sensorRunning && this.sensor ? this.dueSensorEpochs(now) : [];
+          const needDisplay = now !== this.displayMs || !this.displayPV;
+          if (epochs.length || needDisplay) {
+            const outs = await prop.propagateMany(needDisplay ? [...epochs, now] : epochs);
+            if (!this.destroyed && prop === this.prop) {
+              if (this.sensorRunning) this.evaluateSensorEpochs(epochs, outs);
+              if (needDisplay) {
+                this.displayPV = outs[outs.length - 1];
+                this.displayMs = now;
+                this.positionsDirty = true;
+              }
+              this.propMs = this.propMs ? this.propMs * 0.9 + prop.lastDurationMs * 0.1 : prop.lastDurationMs;
+            }
+          }
+        } catch (e) {
+          console.error("Propagation failed", e);
+          await new Promise((r) => setTimeout(r, 500));
+        } finally {
+          this.pumping = false;
+        }
+      }
+      await this.nextFrame();
+    }
+  }
+
+  /** Sensor epochs (fixed cadence) that are due at `now`, at most a batch. */
+  private dueSensorEpochs(now: number): number[] {
+    const cadence = Math.max(1, this.sensor!.config.cadenceS) * 1000;
+    if (this.nextObsMs - now > 2 * cadence) {
+      // Time moved backwards: restart sampling from here.
+      this.nextObsMs = now;
+    } else if (now - this.nextObsMs > MAX_LAG_MS) {
+      // Too far behind (large jump or very high speed): skip ahead.
+      this.skippedMs += now - this.nextObsMs;
+      this.nextObsMs = now;
+    }
+    const out: number[] = [];
+    for (let t = this.nextObsMs; t <= now && out.length < MAX_EPOCHS_PER_BATCH; t += cadence) out.push(t);
+    return out;
+  }
+
+  private evaluateSensorEpochs(epochs: number[], outs: Float32Array[]) {
+    const sensor = this.sensor!;
+    const cadence = Math.max(1, sensor.config.cadenceS) * 1000;
+    for (let k = 0; k < epochs.length; k++) {
+      for (const i of sensor.detectedList) this.dirtyColors.push(i);
+      sensor.evaluate(epochs[k], outs[k]);
+      for (const i of sensor.detectedList) this.dirtyColors.push(i);
+      this.nextObsMs = epochs[k] + cadence;
+      this.sampledMs += cadence;
+      this.epochs++;
+    }
+    this.lagMs = Math.max(0, this.simMs() - this.nextObsMs);
+  }
+
+  private applyPositions() {
+    const pv = this.displayPV!;
+    const theta = gmst(this.displayMs);
+    this.rotC = Math.cos(theta);
+    this.rotS = Math.sin(theta);
+    const m = this.temeToFixed as unknown as number[];
+    // Column-major rotation Rz(theta): TEME -> Earth fixed
+    m[0] = this.rotC;
+    m[1] = -this.rotS;
+    m[4] = this.rotS;
+    m[5] = this.rotC;
+    const mm = this.temeToFixed;
+    this.points.modelMatrix = mm;
+    this.orbits.modelMatrix = mm;
+    this.selPoints.modelMatrix = mm;
+    this.selLabels.modelMatrix = mm;
+
+    const p = new Cesium.Cartesian3();
+    const list = this.pointList;
+    let shownCount = 0;
+    for (let i = 0; i < this.n; i++) {
+      const o = i * 6;
+      const x = pv[o];
+      const ok = x === x ? 1 : 0;
+      this.valid[i] = ok;
+      const show = ok & this.filterMask[i];
+      if (show) {
+        p.x = x * 1000;
+        p.y = pv[o + 1] * 1000;
+        p.z = pv[o + 2] * 1000;
+        list[i].position = p;
+        shownCount++;
+      }
+      if (show !== this.shown[i]) {
+        list[i].show = show === 1;
+        this.shown[i] = show;
+      }
+    }
+    this.shownCount = shownCount;
+    this.positionsDirty = false;
+  }
+
+  private colorFor(i: number): number {
+    if (this.sensorActive && this.sensor) {
+      if (this.sensor.detectedNow[i]) return KEY_DETECTED;
+      if (this.sensor.observed[i]) return this.sensor.odEnabled && this.sigmaKey[i] ? this.sigmaKey[i] : KEY_OBSERVED;
+      return KEY_UNOBSERVED;
+    }
+    return this.baseKey[i];
+  }
+
+  private applyColor(i: number, scratch: Cesium.Color) {
+    const key = this.colorFor(i);
+    const pt = this.pointList[i];
+    if (key !== this.colorKey[i]) {
+      pt.color = unpack(key, scratch) as Cesium.Color;
+      this.colorKey[i] = key;
+    }
+    const size = this.sensorActive && this.sensor?.detectedNow[i] ? this.display.dotSize + 2 : this.display.dotSize;
+    if (size !== this.sizeKey[i]) {
+      pt.pixelSize = size;
+      this.sizeKey[i] = size;
+    }
+  }
+
+  private applyColors() {
+    const scratch = new Cesium.Color();
+    if (this.allColorsDirty) {
+      for (let i = 0; i < this.n; i++) this.applyColor(i, scratch);
+      this.allColorsDirty = false;
+      this.dirtyColors.length = 0;
+    } else if (this.dirtyColors.length) {
+      for (const i of this.dirtyColors) this.applyColor(i, scratch);
+      this.dirtyColors.length = 0;
+    }
+    // Uncertainty-driven shading, refreshed round-robin.
+    const sensor = this.sensor;
+    if (this.sensorActive && sensor?.odEnabled && sensor.observedCount && this.displayPV) {
+      const end = Math.min(this.n, this.sigmaCursor + SIGMA_CHUNK);
+      for (let i = this.sigmaCursor; i < end; i++) {
+        if (!sensor.observed[i]) continue;
+        const sigma = sensor.positionSigmaKm(i, this.displayMs);
+        if (sigma === sigma) this.sigmaKey[i] = pack(sigmaColor(sigma));
+        this.applyColor(i, scratch);
+      }
+      this.sigmaCursor = end >= this.n ? 0 : end;
+    }
+  }
+
+  private computeBaseColors() {
+    const cache = new Map<string, number>();
+    for (const o of this.objects) {
+      const hex = baseColor(o, this.display.colorMode, this.display.topCountries);
+      let key = cache.get(hex);
+      if (key === undefined) {
+        key = pack(hexToRgba(hex, 0.95));
+        cache.set(hex, key);
+      }
+      this.baseKey[o.index] = key;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Display settings
+
+  /** Which base maps can be offered (custom tiles and ion need configuration). */
+  get availableBaseMaps(): BaseMap[] {
+    const ion = this.opts.ionToken && !this.ionFailed;
+    return [...(this.opts.tilesUrl ? (["tiles"] as BaseMap[]) : []), "natural", ...(ion ? (["ion"] as BaseMap[]) : [])];
+  }
+
+  private makeBaseLayer(kind: BaseMap): Cesium.ImageryLayer {
+    if (kind === "tiles" && this.opts.tilesUrl) {
+      return Cesium.ImageryLayer.fromProviderAsync(
+        Promise.resolve(
+          new Cesium.UrlTemplateImageryProvider({
+            url: `${this.opts.tilesUrl}{z}/{x}/{y}.png`,
+            tilingScheme: new Cesium.WebMercatorTilingScheme(),
+            maximumLevel: 5,
+            subdomains: ["a", "b", "c"],
+          })
+        ),
+        {}
+      );
+    }
+    if (kind === "ion" && this.opts.ionToken) {
+      const layer = Cesium.ImageryLayer.fromWorldImagery({});
+      // Invalid or expired token, or ion unreachable: fall back to Natural Earth.
+      layer.errorEvent.addEventListener((err: unknown) => {
+        console.warn("Cesium ion imagery unavailable, using Natural Earth instead:", err);
+        this.ionFailed = true;
+        if (!this.destroyed) this.applyBaseMap();
+      });
+      return layer;
+    }
+    return Cesium.ImageryLayer.fromProviderAsync(
+      Cesium.TileMapServiceImageryProvider.fromUrl(Cesium.buildModuleUrl("Assets/Textures/NaturalEarthII")),
+      {}
+    );
+  }
+
+  private applyBaseMap() {
+    const layers = this.viewer.imageryLayers;
+    const kind = this.availableBaseMaps.includes(this.display.baseMap) ? this.display.baseMap : "natural";
+    if (kind !== this.baseMapKind) {
+      layers.removeAll(true);
+      layers.add(this.makeBaseLayer(kind), 0);
+      this.baseMapKind = kind;
+    }
+    const layer = layers.length ? layers.get(0) : undefined;
+    if (layer) layer.brightness = this.display.mapBrightness;
+  }
+
+  setDisplay(next: Partial<DisplaySettings>) {
+    const prev = this.display;
+    this.display = { ...prev, ...next };
+    if (next.colorMode !== undefined || next.topCountries !== undefined) {
+      this.computeBaseColors();
+      this.allColorsDirty = true;
+    }
+    if (next.dotSize !== undefined && next.dotSize !== prev.dotSize) this.allColorsDirty = true;
+    if (next.orbitMode !== undefined) this.orbitsDirty = true;
+    if (next.lighting !== undefined) this.viewer.scene.globe.enableLighting = next.lighting;
+    if (next.sky !== undefined) this.applySky();
+    if (next.baseMap !== undefined || next.mapBrightness !== undefined) this.applyBaseMap();
+  }
+
+  private applySky() {
+    const scene = this.viewer.scene;
+    const mode = this.display.sky;
+    if (mode === "off") {
+      if (scene.skyBox) scene.skyBox.show = false;
+      return;
+    }
+    if (!this.skyBoxes[mode]) {
+      const base = "/cesiumAssets/skybox/realistic/3840";
+      this.skyBoxes[mode] =
+        mode === "realistic"
+          ? new Cesium.SkyBox({
+              sources: {
+                positiveX: `${base}/px.webp`,
+                negativeX: `${base}/nx.webp`,
+                positiveY: `${base}/py.webp`,
+                negativeY: `${base}/ny.webp`,
+                positiveZ: `${base}/pz.webp`,
+                negativeZ: `${base}/nz.webp`,
+              },
+            })
+          : Cesium.SkyBox.createEarthSkyBox();
+    }
+    scene.skyBox = this.skyBoxes[mode]!;
+    scene.skyBox.show = true;
+  }
+
+  /** Filter from the UI: mask[i] = 1 keeps object i visible. */
+  setFilter(mask: Uint8Array, indices: number[]) {
+    this.filterMask = mask;
+    this.filtered = indices;
+    this.positionsDirty = !!this.displayPV;
+    if (this.display.orbitMode === "filtered" || this.display.orbitMode === "observed") this.orbitsDirty = true;
+  }
+
+  setSensorDisplay(next: Partial<SensorDisplaySettings>) {
+    this.sensorDisplay = { ...this.sensorDisplay, ...next };
+    if (next.showFor !== undefined || next.forRangeKm !== undefined || next.showRings !== undefined) {
+      this.rebuildSensorOverlay();
+    }
+    if (next.ellipsoidMode !== undefined) this.ellipsoidListTime = 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Time
+
+  setPlaying(playing: boolean) {
+    this.viewer.clock.shouldAnimate = playing;
+  }
+
+  setMultiplier(multiplier: number) {
+    this.viewer.clock.multiplier = multiplier;
+  }
+
+  setTime(ms: number) {
+    this.viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(ms));
+    this.orbitsDirty = true;
+  }
+
+  /** Next time the site is dark enough for the current sensor settings. */
+  findNextDarkTime(fromMs: number): number | null {
+    if (!this.sensor) return null;
+    return nextDarkTime(this.sensor.ground, fromMs, this.sensor.config.maxSunElevationDeg);
+  }
+
+  // -------------------------------------------------------------------------
+  // Sensor
+
+  setSensorConfig(cfg: SensorConfig) {
+    if (!this.sensor) return;
+    const prev = this.sensor.config;
+    this.sensor.configure(cfg);
+    this.ground = this.sensor.ground;
+    if (
+      prev.mode !== cfg.mode ||
+      prev.minElevationDeg !== cfg.minElevationDeg ||
+      prev.site !== cfg.site ||
+      prev.telescope !== cfg.telescope
+    ) {
+      this.rebuildSensorOverlay();
+    }
+  }
+
+  setOdEnabled(enabled: boolean) {
+    this.sensor?.setOdEnabled(enabled);
+    this.allColorsDirty = true;
+  }
+
+  startSensor() {
+    if (!this.sensor) return;
+    if (!this.sensorActive) {
+      this.sensorActive = true;
+      this.sensorStartedMs = this.simMs();
+      this.sampledMs = 0;
+      this.skippedMs = 0;
+      this.epochs = 0;
+      this.allColorsDirty = true;
+    }
+    this.nextObsMs = this.simMs();
+    this.sensorRunning = true;
+  }
+
+  pauseSensor() {
+    this.sensorRunning = false;
+  }
+
+  resetSensor() {
+    this.sensorRunning = false;
+    this.sensorActive = false;
+    this.sensor?.reset();
+    this.sigmaKey.fill(0);
+    this.allColorsDirty = true;
+    this.ellipsoidListTime = 0;
+    if (this.display.orbitMode === "observed") this.orbitsDirty = true;
+  }
+
+  private rebuildSensorOverlay() {
+    for (const e of this.forEntities) this.viewer.entities.remove(e);
+    this.forEntities = [];
+    this.forLines.removeAll();
+    this.forLabels.removeAll();
+    const sensor = this.sensor;
+    if (!sensor) return;
+    const site = sensor.config.site;
+    const pos = Cesium.Cartesian3.fromDegrees(site.lonDeg, site.latDeg, site.elevationM);
+
+    this.forEntities.push(
+      this.viewer.entities.add({
+        position: pos,
+        point: {
+          pixelSize: 9,
+          color: Cesium.Color.fromCssColorString("#ffd166"),
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text: `${site.abbreviation} · ${site.name} (${site.stationNumber})`,
+          font: "600 13px system-ui, sans-serif",
+          fillColor: Cesium.Color.fromCssColorString("#ffd166"),
+          showBackground: true,
+          backgroundColor: Cesium.Color.fromCssColorString("rgba(10,16,28,0.8)"),
+          pixelOffset: new Cesium.Cartesian2(0, -18),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      })
+    );
+    if (!this.sensorDisplay.showFor) return;
+
+    const half = sensor.coneHalfAngle();
+    const range = Math.min(this.sensorDisplay.forRangeKm, site.maxRangeKm) * 1000;
+    const inner = Math.min(site.minRangeKm * 1000, range * 0.5);
+    this.forEntities.push(
+      this.viewer.entities.add({
+        position: pos,
+        ellipsoid: {
+          radii: new Cesium.Cartesian3(range, range, range),
+          innerRadii: new Cesium.Cartesian3(inner, inner, inner),
+          minimumCone: 0,
+          maximumCone: half,
+          material: C_ACCENT.withAlpha(0.09),
+          outline: false,
+          slicePartitions: 72,
+          stackPartitions: 36,
+        },
+      })
+    );
+
+    // Cone edges: rim at the displayed range plus generator lines.
+    const { east, north, up } = enuBasis(site.latDeg, site.lonDeg);
+    const site0 = this.sensor!.ground.ecef;
+    const dir = (az: number, coneAngle: number) => {
+      const el = Math.PI / 2 - coneAngle;
+      const ce = Math.cos(el);
+      return [0, 1, 2].map((k) => ce * (Math.sin(az) * east[k] + Math.cos(az) * north[k]) + Math.sin(el) * up[k]);
+    };
+    const toCart = (v: number[]) => new Cesium.Cartesian3(v[0] * 1000, v[1] * 1000, v[2] * 1000);
+    const edge = C_ACCENT.withAlpha(0.7);
+    const rim: Cesium.Cartesian3[] = [];
+    for (let a = 0; a <= 360; a += 4) {
+      const d = dir(a * DEG, half);
+      rim.push(toCart([0, 1, 2].map((k) => site0[k] + (d[k] * range) / 1000)));
+    }
+    this.forLines.add({ positions: rim, width: 1.5, material: Cesium.Material.fromType("Color", { color: edge }) });
+    for (let a = 0; a < 360; a += 45) {
+      const d = dir(a * DEG, half);
+      this.forLines.add({
+        positions: [toCart(Array.from(site0)), toCart([0, 1, 2].map((k) => site0[k] + (d[k] * range) / 1000))],
+        width: 1,
+        material: Cesium.Material.fromType("Color", { color: C_ACCENT.withAlpha(0.35) }),
+      });
+    }
+
+    if (!this.sensorDisplay.showRings) return;
+    // Where the FOR boundary cuts reference altitude shells.
+    const r0 = Math.hypot(site0[0], site0[1], site0[2]);
+    for (const ring of ALT_RINGS) {
+      const R = 6378.137 + ring.km;
+      const pts: Cesium.Cartesian3[] = [];
+      let ok = true;
+      for (let a = 0; a <= 360; a += 3) {
+        const d = dir(a * DEG, half);
+        const b = site0[0] * d[0] + site0[1] * d[1] + site0[2] * d[2];
+        const s = -b + Math.sqrt(b * b - (r0 * r0 - R * R));
+        if (!(s >= site.minRangeKm && s <= site.maxRangeKm)) {
+          ok = false;
+          break;
+        }
+        pts.push(toCart([0, 1, 2].map((k) => site0[k] + d[k] * s)));
+      }
+      if (!ok) continue;
+      this.forLines.add({
+        positions: pts,
+        width: 1.5,
+        material: Cesium.Material.fromType("PolylineDash", {
+          color: Cesium.Color.fromCssColorString("#ffd166").withAlpha(0.75),
+          dashLength: 12,
+        }),
+      });
+      this.forLabels.add({
+        position: pts[0],
+        text: `FOR @ ${ring.label}`,
+        font: "500 11px system-ui, sans-serif",
+        fillColor: Cesium.Color.fromCssColorString("#ffd166"),
+        showBackground: true,
+        backgroundColor: Cesium.Color.fromCssColorString("rgba(10,16,28,0.7)"),
+        pixelOffset: new Cesium.Cartesian2(6, 0),
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+      });
+    }
+    // GEO belt for reference (Earth fixed: geostationary objects do not move in it).
+    const geo: Cesium.Cartesian3[] = [];
+    for (let a = 0; a <= 360; a += 2) {
+      geo.push(new Cesium.Cartesian3(42164e3 * Math.cos(a * DEG), 42164e3 * Math.sin(a * DEG), 0));
+    }
+    this.forLines.add({
+      positions: geo,
+      width: 1,
+      material: Cesium.Material.fromType("PolylineDash", {
+        color: Cesium.Color.fromCssColorString(REGIME_COLORS.GEO).withAlpha(0.45),
+        dashLength: 8,
+      }),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Selection, orbits and uncertainty ellipsoids
+
+  select(index: number | null) {
+    this.selected = index;
+    if (index === null) this.setFollow(false);
+    if (this.display.orbitMode === "selected") this.orbitsDirty = true;
+    this.ellipsoidListTime = 0;
+  }
+
+  setFollow(follow: boolean) {
+    this.follow = follow && this.selected !== null;
+    this.viewer.trackedEntity = this.follow ? this.followEntity : undefined;
+  }
+
+  private selectedTeme(): [number, number, number, number, number, number] | null {
+    const i = this.selected;
+    const pv = this.displayPV;
+    if (i === null || !pv) return null;
+    const o = i * 6;
+    if (pv[o] !== pv[o]) return null;
+    return [pv[o], pv[o + 1], pv[o + 2], pv[o + 3], pv[o + 4], pv[o + 5]];
+  }
+
+  private selectedFixedPosition(result?: Cesium.Cartesian3): Cesium.Cartesian3 | undefined {
+    const s = this.selectedTeme();
+    if (!s) return undefined;
+    const out = result ?? new Cesium.Cartesian3();
+    out.x = (this.rotC * s[0] + this.rotS * s[1]) * 1000;
+    out.y = (-this.rotS * s[0] + this.rotC * s[1]) * 1000;
+    out.z = s[2] * 1000;
+    return out;
+  }
+
+  private updateSelection() {
+    const s = this.selectedTeme();
+    if (!s) {
+      this.selMarker.show = false;
+      this.selLabel.show = false;
+      return;
+    }
+    const p = new Cesium.Cartesian3(s[0] * 1000, s[1] * 1000, s[2] * 1000);
+    this.selMarker.position = p;
+    this.selMarker.show = true;
+    this.selLabel.position = p;
+    this.selLabel.text = this.objects[this.selected!].name;
+    this.selLabel.show = true;
+  }
+
+  private orbitCandidates(): number[] {
+    switch (this.display.orbitMode) {
+      case "selected":
+        return this.selected === null ? [] : [this.selected];
+      case "filtered":
+        return this.filtered.length <= MAX_ORBITS ? this.filtered : [];
+      case "observed": {
+        const s = this.sensor;
+        if (!s) return [];
+        const ids = this.filtered.filter((i) => s.observed[i]);
+        ids.sort((a, b) => s.lastSeenMs[b] - s.lastSeenMs[a]);
+        return ids.slice(0, MAX_ORBITS);
+      }
+      default:
+        return [];
+    }
+  }
+
+  private updateOrbits() {
+    const prop = this.prop;
+    if (!prop || !this.displayPV) return;
+    const stale = Math.abs(this.displayMs - this.orbitTimeMs) > 3 * 3600e3;
+    const observedTick = this.display.orbitMode === "observed" && this.sensorRunning && performance.now() - this.orbitTimeWall > 3000;
+    if (!this.orbitsDirty && !stale && !observedTick) return;
+    const ids = this.orbitCandidates();
+    const same = ids.length === this.orbitIds.length && ids.every((v, k) => v === this.orbitIds[k]);
+    this.orbitTimeWall = performance.now();
+    if (same && !this.orbitsDirty && !stale) return;
+    this.orbitsDirty = false;
+    this.orbitTimeMs = this.displayMs;
+    this.orbitIds = ids.slice();
+    this.orbits.removeAll();
+    const materials = new Map<number, Cesium.Material>();
+    for (const i of ids) {
+      const o = this.objects[i];
+      const path = prop.orbitPath(i, this.displayMs, o.periodMin, ORBIT_SAMPLES);
+      const positions: Cesium.Cartesian3[] = [];
+      for (let k = 0; k < ORBIT_SAMPLES; k++) {
+        const x = path[k * 3];
+        if (x === x) positions.push(new Cesium.Cartesian3(x * 1000, path[k * 3 + 1] * 1000, path[k * 3 + 2] * 1000));
+      }
+      if (positions.length < 2) continue;
+      const isSel = i === this.selected;
+      const key = isSel ? -1 : this.colorKey[i] || this.baseKey[i];
+      let mat = materials.get(key);
+      if (!mat) {
+        const c = isSel ? C_SELECT.withAlpha(0.9) : (unpack(key, new Cesium.Color()) as Cesium.Color).withAlpha(0.4);
+        mat = Cesium.Material.fromType("Color", { color: c });
+        materials.set(key, mat);
+      }
+      this.orbits.add({ positions, width: isSel ? 2 : 1, material: mat });
+    }
+  }
+  private ellipsoidCandidates(): number[] {
+    const s = this.sensor;
+    const mode = this.sensorDisplay.ellipsoidMode;
+    if (!s || !s.odEnabled || !s.covTimeMs || mode === "off" || !this.sensorActive) return [];
+    const has = (i: number) => s.covTimeMs![i] === s.covTimeMs![i];
+    if (mode === "selected") return this.selected !== null && has(this.selected) ? [this.selected] : [];
+    const ids: number[] = [];
+    for (const i of this.filtered) if (s.observed[i] && has(i)) ids.push(i);
+    ids.sort((a, b) => s.lastSeenMs[b] - s.lastSeenMs[a]);
+    const top = ids.slice(0, MAX_ELLIPSOIDS);
+    if (this.selected !== null && has(this.selected) && !top.includes(this.selected)) top[top.length ? top.length - 1 : 0] = this.selected;
+    return top;
+  }
+
+  private makeEllipsoidPrimitive(): Cesium.Primitive {
+    const prim = new Cesium.Primitive({
+      geometryInstances: new Cesium.GeometryInstance({
+        geometry: new Cesium.EllipsoidGeometry({
+          radii: new Cesium.Cartesian3(1, 1, 1),
+          stackPartitions: 16,
+          slicePartitions: 24,
+          vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
+        }),
+        attributes: {
+          color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString("#3ddc84").withAlpha(0.3)),
+        },
+      }),
+      appearance: new Cesium.PerInstanceColorAppearance({ translucent: true, closed: true }),
+      asynchronous: false,
+      allowPicking: false,
+      show: false,
+    });
+    return this.viewer.scene.primitives.add(prim);
+  }
+
+  private updateEllipsoids() {
+    const sensor = this.sensor;
+    const pv = this.displayPV;
+    const now = performance.now();
+    if (now - this.ellipsoidListTime > 500) {
+      this.ellipsoidIds = this.ellipsoidCandidates();
+      this.ellipsoidListTime = now;
+    }
+    const ids = this.ellipsoidIds;
+    while (this.ellipsoids.length < ids.length) this.ellipsoids.push(this.makeEllipsoidPrimitive());
+    for (let k = ids.length; k < this.ellipsoids.length; k++) this.ellipsoids[k].show = false;
+    if (!sensor || !pv || !sensor.cov || !sensor.covTimeMs) return;
+
+    const C = new Float64Array(9);
+    const vals = new Float64Array(3);
+    const vecs = new Float64Array(9);
+    const mat = new Cesium.Matrix4();
+    const m = mat as unknown as number[];
+    const scale = this.sensorDisplay.ellipsoidScale * this.sensorDisplay.ellipsoidSigma * 1000;
+    const { rotC: c, rotS: s } = this;
+    for (let k = 0; k < ids.length; k++) {
+      const i = ids[k];
+      const prim = this.ellipsoids[k];
+      const o = i * 6;
+      const x = pv[o];
+      if (x !== x || !this.filterMask[i]) {
+        prim.show = false;
+        continue;
+      }
+      const y = pv[o + 1];
+      const z = pv[o + 2];
+      const vx = pv[o + 3];
+      const vy = pv[o + 4];
+      const vz = pv[o + 5];
+      positionCovarianceAfter(
+        sensor.cov,
+        i * 36,
+        sensor.meanMotionRadS(i),
+        (this.displayMs - sensor.covTimeMs[i]) / 1000,
+        sensor.config.od.processNoise,
+        C
+      );
+      eigenSym3(C, vals, vecs);
+      // RTN basis in TEME
+      const r = Math.hypot(x, y, z);
+      const R = [x / r, y / r, z / r];
+      let h = [y * vz - z * vy, z * vx - x * vz, x * vy - y * vx];
+      const hn = Math.hypot(h[0], h[1], h[2]);
+      h = h.map((v) => v / hn);
+      const T = [h[1] * R[2] - h[2] * R[1], h[2] * R[0] - h[0] * R[2], h[0] * R[1] - h[1] * R[0]];
+      for (let j = 0; j < 3; j++) {
+        const er = vecs[j];
+        const et = vecs[3 + j];
+        const en = vecs[6 + j];
+        const tx = er * R[0] + et * T[0] + en * h[0];
+        const ty = er * R[1] + et * T[1] + en * h[1];
+        const tz = er * R[2] + et * T[2] + en * h[2];
+        // Cap at 3,000 km: beyond that the linearised covariance means nothing.
+        const a = Math.min(3e6, scale * Math.sqrt(Math.max(vals[j], 1e-12)));
+        m[j * 4] = (c * tx + s * ty) * a;
+        m[j * 4 + 1] = (-s * tx + c * ty) * a;
+        m[j * 4 + 2] = tz * a;
+        m[j * 4 + 3] = 0;
+      }
+      m[12] = (c * x + s * y) * 1000;
+      m[13] = (-s * x + c * y) * 1000;
+      m[14] = z * 1000;
+      m[15] = 1;
+      // Copy, not assign: each primitive needs its own matrix instance.
+      Cesium.Matrix4.clone(mat, prim.modelMatrix);
+      prim.show = true;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Camera
+
+  flyHome(duration = 1.5) {
+    this.setFollow(false);
+    this.viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(15, -25, 3.2e7), duration });
+  }
+
+  flyToSensor() {
+    if (!this.sensor) return;
+    this.setFollow(false);
+    const site = this.sensor.config.site;
+    const center = Cesium.Cartesian3.fromDegrees(site.lonDeg, site.latDeg, 0);
+    this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 1), {
+      offset: new Cesium.HeadingPitchRange(0, -40 * DEG, 1.6e7),
+      duration: 1.8,
+    });
+  }
+
+  flyToSelected() {
+    const p = this.selectedFixedPosition();
+    if (!p) return;
+    this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(p, 1), {
+      offset: new Cesium.HeadingPitchRange(0, -35 * DEG, 4e6),
+      duration: 1.5,
+    });
+  }
+
+  private pickIndex(pos: Cesium.Cartesian2): number | null {
+    const picked = this.viewer.scene.pick(pos, 7, 7);
+    if (picked && picked.collection === this.points && typeof picked.id === "number") return picked.id;
+    return null;
+  }
+
+  async setBackend(pref: BackendPreference) {
+    const prop = this.prop;
+    if (!prop) return;
+    this.prop = null; // pause the loop
+    while (this.pumping) await new Promise((r) => setTimeout(r, 5));
+    try {
+      await prop.setBackend(pref);
+    } finally {
+      this.prop = prop;
+      this.propMs = 0;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Snapshot for the UI
+
+  getSnapshot(): EngineSnapshot {
+    const sensor = this.sensor;
+    const simMs = this.simMs();
+    let selected: SelectedDetails | null = null;
+    const st = this.selectedTeme();
+    if (st && sensor && this.selected !== null) {
+      const i = this.selected;
+      const fixed = this.selectedFixedPosition()!;
+      const carto = Cesium.Cartographic.fromCartesian(fixed);
+      const geo = sensor.geometry(this.displayMs, st[0], st[1], st[2], sensor.brightnessTerm(i));
+      selected = {
+        index: i,
+        altitudeKm: carto ? carto.height / 1000 : NaN,
+        latDeg: carto ? carto.latitude / DEG : NaN,
+        lonDeg: carto ? carto.longitude / DEG : NaN,
+        speedKmS: Math.hypot(st[3], st[4], st[5]),
+        rangeKm: geo.rangeKm,
+        elevationDeg: geo.elevationDeg,
+        sunlit: geo.sunlit,
+        phaseDeg: geo.phaseDeg,
+        magnitude: geo.magnitude,
+        observed: !!sensor.observed[i],
+        detectedNow: !!sensor.detectedNow[i],
+        detections: sensor.detections[i],
+        firstSeenMs: sensor.firstSeenMs[i],
+        lastSeenMs: sensor.lastSeenMs[i],
+        sigmaKm: sensor.positionSigmaKm(i, this.displayMs),
+      };
+    }
+    const sunEl = this.ground ? sunElevationAt(this.ground, simMs) / DEG : NaN;
+    const total = this.sampledMs + this.skippedMs;
+    return {
+      ready: this.ready,
+      backend: this.backendLabel(),
+      objects: this.n,
+      shown: this.shownCount,
+      fps: this.fps,
+      propMs: this.propMs,
+      simMs,
+      multiplier: this.viewer.clock.multiplier,
+      playing: this.viewer.clock.shouldAnimate,
+      sensor: {
+        active: this.sensorActive,
+        running: this.sensorRunning,
+        odEnabled: !!sensor?.odEnabled,
+        observed: sensor?.observedCount ?? 0,
+        detectedNow: sensor?.detectedList.length ?? 0,
+        siteSunElevationDeg: sunEl,
+        siteDark: sensor ? sunEl <= sensor.config.maxSunElevationDeg : false,
+        coverage: total > 0 ? this.sampledMs / total : 1,
+        lagS: this.lagMs / 1000,
+        epochs: this.epochs,
+        startedMs: this.sensorStartedMs,
+        medianSigmaKm: this.medianSigma(),
+      },
+      selected,
+    };
+  }
+
+  private backendLabel(): string {
+    const p = this.prop;
+    if (!p) return "—";
+    const cpu = p.cpuThreads ? `CPU ×${p.cpuThreads}` : "CPU";
+    if (p.lastUsed !== "CPU") return p.lastUsed;
+    return p.kind === "CPU" ? cpu : `${cpu} (> 69 d from epoch)`;
+  }
+
+  private medianCache = { t: 0, v: NaN };
+  private medianSigma(): number {
+    const s = this.sensor;
+    if (!s?.odEnabled || !s.observedCount) return NaN;
+    const now = performance.now();
+    if (now - this.medianCache.t < 2000) return this.medianCache.v;
+    const vals: number[] = [];
+    for (let i = 0; i < this.n; i++) if (s.observed[i]) vals.push(s.positionSigmaKm(i, this.displayMs));
+    vals.sort((a, b) => a - b);
+    this.medianCache = { t: now, v: vals.length ? vals[vals.length >> 1] : NaN };
+    return this.medianCache.v;
+  }
+
+  /** Objects observed so far, most recent first (for lists). */
+  observedIndices(): number[] {
+    const s = this.sensor;
+    if (!s) return [];
+    const ids: number[] = [];
+    for (let i = 0; i < this.n; i++) if (s.observed[i]) ids.push(i);
+    return ids;
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.frameWaiters.forEach((w) => w());
+    this.handler.destroy();
+    this.viewer.scene.preRender.removeEventListener(this.onPreRender);
+    this.viewer.scene.postRender.removeEventListener(this.onPostRender);
+    this.prop?.dispose();
+    this.viewer.destroy();
+  }
+}

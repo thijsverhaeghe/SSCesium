@@ -1,0 +1,283 @@
+// SGP4 propagation of the whole catalogue with sgp4.gl: WebGPU when available,
+// WebGL as a fallback, and the library's (WASM, f64) CPU path in a pool of Web
+// Workers otherwise (also used beyond 69 days from the TLE epochs, where the
+// f32 GPU kernels refuse to run). The main-thread CPU path is the last resort.
+// Output layout is always [x, y, z, vx, vy, vz] per object in TEME, km and
+// km/s; objects that fail to propagate (e.g. decayed) are returned as NaN.
+
+import wasmInit, { GpuPropagator, WasmConstants, WasmElements, WasmGpuConsts } from "sgp4.gl";
+import type { SpaceObject } from "./catalog";
+import { MS_PER_MIN } from "./astro";
+import { CpuPool } from "./cpuPool";
+
+export type BackendKind = "WebGPU" | "WebGL" | "CPU";
+export type BackendPreference = "gpu" | "cpu";
+
+type Gpu = InstanceType<typeof GpuPropagator>;
+type Constants = InstanceType<typeof WasmConstants>;
+
+let wasmReady: Promise<unknown> | null = null;
+let gpuReady: Promise<{ gpu: Gpu; kind: BackendKind } | null> | null = null;
+
+function ensureWasm() {
+  wasmReady ??= wasmInit();
+  return wasmReady;
+}
+
+/** One GPU device for the page; WebGPU first, WebGL otherwise. */
+function ensureGpu() {
+  gpuReady ??= (async () => {
+    await ensureWasm();
+    try {
+      if (typeof navigator !== "undefined" && "gpu" in navigator) {
+        return { gpu: await GpuPropagator.new_for_web(), kind: "WebGPU" as BackendKind };
+      }
+    } catch (e) {
+      console.warn("WebGPU propagator unavailable, trying WebGL", e);
+    }
+    try {
+      return { gpu: await GpuPropagator.new_for_web_gl(), kind: "WebGL" as BackendKind };
+    } catch (e) {
+      console.warn("WebGL propagator unavailable, using CPU", e);
+      return null;
+    }
+  })();
+  return gpuReady;
+}
+
+const MIN_RADIUS_KM = 6300;
+/** sgp4.gl's GPU kernels are f32 and refuse |t| >= 1e5 min (~69 d) from epoch. */
+const GPU_MAX_MINUTES = 99_000;
+const MAX_RADIUS_KM = 2.0e6;
+
+export class Propagator {
+  readonly count: number;
+  kind: BackendKind = "CPU";
+  /** Backend actually used by the last call (CPU when too far from the TLE epochs). */
+  lastUsed: BackendKind = "CPU";
+  lastDurationMs = 0;
+  private readonly constants: Constants[];
+  private readonly epochMs: Float64Array;
+  private readonly minutes: Float64Array;
+  private readonly epochMin: number;
+  private readonly epochMax: number;
+  private gpu: Gpu | null = null;
+  private setId: number | null = null;
+  private pool: CpuPool | null = null;
+  private busy = false;
+  disposed = false;
+
+  private constructor(constants: Constants[], epochMs: Float64Array) {
+    this.constants = constants;
+    this.epochMs = epochMs;
+    this.count = constants.length;
+    this.minutes = new Float64Array(this.count);
+    this.epochMin = epochMs.reduce((a, b) => Math.min(a, b), Infinity);
+    this.epochMax = epochMs.reduce((a, b) => Math.max(a, b), -Infinity);
+  }
+
+  /**
+   * Builds SGP4 constants for every object. Objects the library rejects are
+   * reported in `kept` (0) so the caller can drop them from the catalogue.
+   */
+  static async create(objects: SpaceObject[], preference: BackendPreference) {
+    await ensureWasm();
+    const enc = new TextEncoder();
+    const kept = new Uint8Array(objects.length);
+    const constants: Constants[] = [];
+    const epochs: number[] = [];
+    for (const o of objects) {
+      try {
+        const el = WasmElements.from_tle(enc.encode(o.name), enc.encode(o.line1), enc.encode(o.line2));
+        const c = WasmConstants.from_elements(el);
+        el.free();
+        constants.push(c);
+        epochs.push(o.epochMs);
+        kept[o.index] = 1;
+      } catch {
+        // rejected by SGP4 (bad elements); dropped from the catalogue
+      }
+    }
+    const p = new Propagator(constants, Float64Array.from(epochs));
+    await p.setBackend(preference);
+    // Worker pool for f64 CPU propagation, started in the background.
+    try {
+      const tles = objects.filter((o) => kept[o.index]).map((o) => [o.name, o.line1, o.line2] as [string, string, string]);
+      const threads = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 2));
+      const pool = new CpuPool(tles, p.epochMs, threads);
+      pool.ready.then(
+        () => {
+          if (p.disposed) pool.dispose();
+          else p.pool = pool;
+        },
+        (e) => {
+          console.warn("CPU worker pool unavailable; using the main thread", e);
+          pool.dispose();
+        }
+      );
+    } catch (e) {
+      console.warn("Could not start CPU workers", e);
+    }
+    return { propagator: p, kept };
+  }
+
+  async setBackend(preference: BackendPreference) {
+    this.releaseGpu();
+    if (preference === "gpu") {
+      const g = await ensureGpu();
+      if (g && !this.disposed) {
+        const gpuConsts = this.constants.map((c) => WasmGpuConsts.from_constants(c));
+        this.setId = g.gpu.register_const_set(gpuConsts);
+        this.gpu = g.gpu;
+        this.kind = g.kind;
+        return;
+      }
+    }
+    this.kind = "CPU";
+  }
+
+  private releaseGpu() {
+    if (this.gpu && this.setId !== null) {
+      try {
+        this.gpu.unregister_const_set(this.setId);
+      } catch (e) {
+        console.warn("unregister_const_set failed", e);
+      }
+    }
+    this.gpu = null;
+    this.setId = null;
+  }
+
+  /**
+   * Propagate every object to several epochs. On the worker pool the epochs
+   * are computed concurrently (pipelined), elsewhere one after the other.
+   */
+  async propagateMany(times: number[]): Promise<Float32Array[]> {
+    if (!times.length) return [];
+    let maxAbs = 0;
+    for (const t of times) {
+      for (const e of [this.epochMin, this.epochMax]) maxAbs = Math.max(maxAbs, Math.abs(t - e) / MS_PER_MIN);
+    }
+    const gpuOk = this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES;
+    if (gpuOk || !this.pool) {
+      const outs: Float32Array[] = [];
+      for (const t of times) outs.push(await this.propagate(t));
+      return outs;
+    }
+    if (this.busy) throw new Error("Propagator is busy");
+    this.busy = true;
+    const t0 = performance.now();
+    try {
+      const pool = this.pool;
+      const outs = await Promise.all(times.map((t) => pool.propagate(t, this.count)));
+      for (const o of outs) sanitize(o, this.count);
+      this.lastUsed = "CPU";
+      return outs;
+    } finally {
+      this.lastDurationMs = (performance.now() - t0) / times.length;
+      this.busy = false;
+    }
+  }
+
+  /** Propagate every object to `ms` (Unix ms, UTC). Calls must not overlap. */
+  async propagate(ms: number): Promise<Float32Array> {
+    if (this.busy) throw new Error("Propagator is busy");
+    this.busy = true;
+    const t0 = performance.now();
+    try {
+      const n = this.count;
+      let maxAbs = 0;
+      for (let i = 0; i < n; i++) {
+        const m = (ms - this.epochMs[i]) / MS_PER_MIN;
+        this.minutes[i] = m;
+        if (m > maxAbs) maxAbs = m;
+        else if (-m > maxAbs) maxAbs = -m;
+      }
+      let out: Float32Array;
+      if (this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES) {
+        this.lastUsed = this.kind;
+        out = await this.gpu.propagate_registered_f32(this.setId, this.minutes);
+      } else if (this.pool) {
+        this.lastUsed = "CPU";
+        out = await this.pool.propagate(ms, n);
+      } else {
+        this.lastUsed = "CPU";
+        out = new Float32Array(n * 6);
+        for (let i = 0; i < n; i++) this.cpuState(i, this.minutes[i], out, i * 6);
+      }
+      sanitize(out, n);
+      return out;
+    } finally {
+      this.lastDurationMs = performance.now() - t0;
+      this.busy = false;
+    }
+  }
+
+  private cpuState(i: number, minutes: number, out: Float32Array | Float64Array, o: number) {
+    try {
+      const p = this.constants[i].propagate(minutes);
+      const r = p.position;
+      const v = p.velocity;
+      p.free();
+      out[o] = r[0];
+      out[o + 1] = r[1];
+      out[o + 2] = r[2];
+      out[o + 3] = v[0];
+      out[o + 4] = v[1];
+      out[o + 5] = v[2];
+    } catch {
+      out[o] = NaN;
+    }
+  }
+
+  /** Worker threads used for CPU propagation (0 = main thread only). */
+  get cpuThreads(): number {
+    return this.pool?.threads ?? 0;
+  }
+
+  /** TEME position/velocity of one object (CPU, f64). */
+  stateAt(i: number, ms: number): Float64Array {
+    const out = new Float64Array(6);
+    this.cpuState(i, (ms - this.epochMs[i]) / MS_PER_MIN, out, 0);
+    return out;
+  }
+
+  /** `samples` TEME positions (km) spanning one orbital period centred on `centerMs`. */
+  orbitPath(i: number, centerMs: number, periodMin: number, samples: number): Float64Array {
+    const out = new Float64Array(samples * 3);
+    const tmp = new Float64Array(6);
+    const span = Math.min(periodMin, 1440 * 2);
+    const start = (centerMs - this.epochMs[i]) / MS_PER_MIN - span / 2;
+    for (let k = 0; k < samples; k++) {
+      this.cpuState(i, start + (span * k) / (samples - 1), tmp, 0);
+      out[k * 3] = tmp[0];
+      out[k * 3 + 1] = tmp[1];
+      out[k * 3 + 2] = tmp[2];
+    }
+    return out;
+  }
+
+  dispose() {
+    this.disposed = true;
+    const release = (): void => {
+      if (this.busy) {
+        setTimeout(release, 20);
+        return;
+      }
+      this.releaseGpu();
+      this.pool?.dispose();
+      for (const c of this.constants) c.free();
+    };
+    release();
+  }
+}
+
+function sanitize(out: Float32Array, n: number) {
+  for (let i = 0; i < n; i++) {
+    const o = i * 6;
+    const r2 = out[o] * out[o] + out[o + 1] * out[o + 1] + out[o + 2] * out[o + 2];
+    if (!(r2 > MIN_RADIUS_KM * MIN_RADIUS_KM && r2 < MAX_RADIUS_KM * MAX_RADIUS_KM) || out[o + 3] !== out[o + 3]) {
+      out[o] = NaN;
+    }
+  }
+}

@@ -9,21 +9,21 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "@vercel/analytics": "^1.5.0",
-    "@vercel/blob": "^2.0.0",
-    "cesium": "^1.115.0",
-    "next": "^14.2.32",
-    "react": "^18",
-    "react-dom": "^18",
+    "@vercel/analytics": "^2.0.1",
+    "@vercel/blob": "^2.4.0",
+    "cesium": "^1.148.1",
+    "next": "^15.5.29",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "sgp4.gl": "^0.1.5-beta"
   },
   "devDependencies": {
-    "@types/node": "^20",
-    "@types/react": "^18",
-    "@types/react-dom": "^18",
-    "copy-webpack-plugin": "^12.0.2",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "copy-webpack-plugin": "^14.0.0",
     "eslint": "^8",
-    "eslint-config-next": "14.1.4",
+    "eslint-config-next": "^15.5.29",
     "typescript": "^5"
   }
 }

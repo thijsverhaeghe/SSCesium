@@ -1,93 +1,59 @@
 // next.config.js
 const path = require("path");
-const process = require("process");
 const CopyWebpackPlugin = require("copy-webpack-plugin");
-const pathBuilder = (subpath) => path.join(process.cwd(), subpath);
+
+const fromRoot = (subpath) => path.join(process.cwd(), subpath);
+
+// Cesium needs its static Workers/Assets/Widgets/ThirdParty served from /cesium.
+// Every copy pattern must carry `info: { minimized: true }` (see README).
+const cesiumCopies = ["Workers", "ThirdParty", "Assets", "Widgets"].map((dir) => ({
+  from: fromRoot(`node_modules/cesium/Build/Cesium/${dir}`),
+  to: `../public/cesium/${dir}`,
+  info: { minimized: true },
+}));
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   webpack: (config, { webpack }) => {
-    // --- your existing Cesium copies ---
+    // Cesium's Gaussian-splat decoder breaks the minified bundle and is unused here.
+    config.resolve.alias = {
+      ...config.resolve.alias,
+      "@spz-loader/core$": fromRoot("lib/stubs/spz-loader.js"),
+    };
     config.plugins.push(
+      new CopyWebpackPlugin({ patterns: cesiumCopies }),
+      new webpack.DefinePlugin({ CESIUM_BASE_URL: JSON.stringify("/cesium") }),
+      // Stand-alone sgp4.gl benchmark page served at /lightweight
       new CopyWebpackPlugin({
         patterns: [
           {
-            from: pathBuilder("node_modules/cesium/Build/Cesium/Workers"),
-            to: "../public/cesium/Workers",
-            info: { minimized: true },
-          },
-        ],
-      }),
-      new CopyWebpackPlugin({
-        patterns: [
-          {
-            from: pathBuilder("node_modules/cesium/Build/Cesium/ThirdParty"),
-            to: "../public/cesium/ThirdParty",
-            info: { minimized: true },
-          },
-        ],
-      }),
-      new CopyWebpackPlugin({
-        patterns: [
-          {
-            from: pathBuilder("node_modules/cesium/Build/Cesium/Assets"),
-            to: "../public/cesium/Assets",
-            info: { minimized: true },
-          },
-        ],
-      }),
-      new CopyWebpackPlugin({
-        patterns: [
-          {
-            from: pathBuilder("node_modules/cesium/Build/Cesium/Widgets"),
-            to: "../public/cesium/Widgets",
-            info: { minimized: true },
-          },
-        ],
-      }),
-      new webpack.DefinePlugin({ CESIUM_BASE_URL: JSON.stringify("/cesium") })
-    );
-
-    // --- add: copy SGP4 demo assets into /public/lightweight ---
-    config.plugins.push(
-      new CopyWebpackPlugin({
-        patterns: [
-          // JS bundle exposed by your sgp4 package (browser build)
-          {
-            from: pathBuilder("node_modules/sgp4.gl/dist/browser/sgp4.iife.js"),
+            from: fromRoot("node_modules/sgp4.gl/dist/browser/sgp4.iife.js"),
             to: "../public/lightweight/sgp4.iife.js",
+            info: { minimized: true },
           },
-          // The wasm artifact needed by the runtime
           {
-            from: pathBuilder("node_modules/sgp4.gl/pkg/sgp4_bg.wasm"),
+            from: fromRoot("node_modules/sgp4.gl/pkg/sgp4_bg.wasm"),
             to: "../public/lightweight/sgp4_bg.wasm",
+            info: { minimized: true },
           },
         ],
       })
     );
-
     return config;
   },
 
-  // --- add: rewrite so /lightweight serves the html file ---
   async rewrites() {
     return [
       { source: "/lightweight", destination: "/lightweight/index.html" },
-      // optional: also handle trailing slash → same doc
       { source: "/lightweight/", destination: "/lightweight/index.html" },
     ];
   },
 
-  // --- add (optional but safe): ensure correct WASM headers in dev/standalone ---
   async headers() {
     return [
       {
         source: "/:path*\\.wasm",
-        headers: [
-          { key: "Content-Type", value: "application/wasm" },
-          // prevents caching while iterating; remove for prod if desired
-          { key: "Cache-Control", value: "no-store" },
-        ],
+        headers: [{ key: "Content-Type", value: "application/wasm" }],
       },
     ];
   },
