@@ -1,8 +1,20 @@
 // next.config.js
+const fs = require("fs");
 const path = require("path");
 const CopyWebpackPlugin = require("copy-webpack-plugin");
 
 const fromRoot = (subpath) => path.join(process.cwd(), subpath);
+
+// Download time of the catalogue committed to public/, so /api/get-tle can tell
+// whether it is newer than the latest download stored in Vercel Blob.
+function bundledCatalogGenerated() {
+  try {
+    const meta = JSON.parse(fs.readFileSync(fromRoot("public/new_tle_meta.json"), "utf8"));
+    return typeof meta.generated === "string" ? meta.generated : "";
+  } catch {
+    return "";
+  }
+}
 
 // Cesium needs its static Workers/Assets/Widgets/ThirdParty served from /cesium.
 // Every copy pattern must carry `info: { minimized: true }` (see README).
@@ -14,6 +26,7 @@ const cesiumCopies = ["Workers", "ThirdParty", "Assets", "Widgets"].map((dir) =>
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  env: { BUNDLED_CATALOG_GENERATED: bundledCatalogGenerated() },
   webpack: (config, { webpack }) => {
     // Cesium's Gaussian-splat decoder breaks the minified bundle and is unused here.
     config.resolve.alias = {

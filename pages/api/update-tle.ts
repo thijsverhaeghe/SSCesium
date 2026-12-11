@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { GpRecord, gpRecordsToCatalogFiles } from "@/lib/catalog";
 import { isAuthorized } from "@/lib/siteAuth";
+import { BLOB_DIR } from "@/lib/catalogStore";
 
 // Downloads the current Space-Track GP catalogue (on-orbit objects with an
 // element set from the last 30 days) and stores it as
@@ -83,11 +84,15 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     let storageType: "vercel-blob" | "local-file" | "none" = "none";
     if (isVercel && hasBlob) {
+      // Every download gets its own file name. Blob files are cached for a month
+      // by browsers and the CDN, so overwriting one name would keep serving the
+      // old catalogue. /api/get-tle picks the newest; older ones are the history.
       const { put } = await import("@vercel/blob");
-      const opts = { access: "public" as const, addRandomSuffix: false, allowOverwrite: true };
-      await put("tle/latest.txt", tleText, { ...opts, contentType: "text/plain" });
-      if (metaText) await put("tle/latest-meta.json", metaText, { ...opts, contentType: "application/json" });
-      await put(`tle/history/tle-${generated.replace(/[:.]/g, "-")}.txt`, tleText, { ...opts, contentType: "text/plain" });
+      const opts = { access: "public" as const, addRandomSuffix: false };
+      const stem = `${BLOB_DIR}catalog-${generated.replace(/[:.]/g, "-")}`;
+      // Metadata first: get-tle looks for the .txt, so it never sees a half-written pair.
+      if (metaText) await put(`${stem}-meta.json`, metaText, { ...opts, contentType: "application/json" });
+      await put(`${stem}.txt`, tleText, { ...opts, contentType: "text/plain" });
       storageType = "vercel-blob";
     } else if (!isVercel) {
       const dir = path.join(process.cwd(), "public");

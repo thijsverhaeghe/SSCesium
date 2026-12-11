@@ -95,6 +95,19 @@ object type, country and RCS size, which the country filter and the brightness m
 Your password is sent only to this app's own API route, which forwards it to
 Space-Track. It is never stored; the username is kept in the browser's local storage.
 
+### Where the live site gets its catalogue
+
+On Vercel, *Download latest catalogue* stores each download in Vercel Blob as
+`tle/catalogs/catalog-<time>.txt`, plus `catalog-<time>-meta.json`. Every download
+gets its own file name, because Blob files are cached by browsers for a month and an
+overwritten file would keep showing the old catalogue. The older files form the history.
+
+`/api/get-tle` compares the newest Blob download with the catalogue committed in
+`public/`, using the download time recorded in `new_tle_meta.json` at build time.
+The newer of the two is used, so a freshly committed catalogue goes live with the
+deployment, and a later download from the Data tab replaces it. The old site's
+`tle/latest.txt` is still recognised but loses to anything newer.
+
 To check the production build before deploying:
 
 ```bash
@@ -115,7 +128,7 @@ settings on Vercel.
 | --- | --- |
 | `NEXT_PUBLIC_TILES_URL` | Prefix of an XYZ tile server, e.g. `https://{s}.tile.openstreetmap.org/`. Enables the *Street map* base map |
 | `NEXT_PUBLIC_CESIUM_TOKEN` | Cesium ion token. Enables the *Satellite* base map, which is then the default. Without a token, or if ion fails to load, the viewer uses Natural Earth |
-| `BLOB_READ_WRITE_TOKEN` | Vercel Blob. On Vercel the downloaded catalogue is stored as `tle/latest.txt` and `tle/latest-meta.json`, plus a history copy |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob, where downloads from the Data tab are stored (see *Where the live site gets its catalogue*). Vercel sets it when a Blob store is connected to the project |
 | `SITE_PASSWORD` | Turns on the site-wide password (see *Password protection*) |
 | `SITE_SESSION_SECRET` | Optional extra secret mixed into the session signature. Use a long random string |
 | `APP_UPDATE_TOKEN` | If set, `/api/update-tle` requires this value in the *Update token* field (`x-update-token` header) |
@@ -125,7 +138,8 @@ settings on Vercel.
 ```
 middleware.ts             password gate (active when SITE_PASSWORD is set)
 pages/index.tsx           page shell (client-only App)
-pages/api/get-tle.ts      tells the client where the catalogue is (Blob, else public/)
+pages/api/get-tle.ts      tells the client where the catalogue is (newest of Blob and public/)
+lib/catalogStore.ts       Blob naming and the newest-catalogue rule
 pages/api/update-tle.ts   Space-Track download (GP class, last 30 days, with metadata)
 Components/App.tsx        state, boot sequence, layout
 Components/panels/*       Objects, Display, Sensor and Data tabs
