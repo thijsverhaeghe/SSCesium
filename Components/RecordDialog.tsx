@@ -6,14 +6,73 @@ import {
   OUTPUT_SIZES,
   OutputSize,
   OverlaySpec,
+  composeFrame,
+  creditsText,
   downloadBlob,
   fileStamp,
+  outputDims,
   renderTimelapse,
 } from "@/lib/recorder";
+import { CaptureGuide } from "./CaptureGuide";
 import { Button, Field, Note, Segmented, Slider, Toggle } from "./ui/controls";
 
 // Movie maker: a time-lapse rendered frame by frame between two times (smooth
-// at any speed), or a live recording of the screen as it plays.
+// at any speed), or a live recording of the screen as it plays. While it is
+// open the panels are hidden (see App), the recorded area is marked on the view,
+// the camera stays usable to frame the shot, and a live preview shows the
+// output frame with its caption.
+
+const PREVIEW_MAX_W = 480;
+const PREVIEW_MAX_H = 300;
+
+/** The output frame, composed from the current view a few times per second. */
+function Preview({ engine, spec, dims, paused }: { engine: SceneEngine; spec: OverlaySpec; dims: [number, number]; paused: boolean }) {
+  const ref = React.useRef<HTMLCanvasElement | null>(null);
+  const specRef = React.useRef(spec);
+  specRef.current = spec;
+  let pw = PREVIEW_MAX_W;
+  let ph = Math.round((pw * dims[1]) / dims[0]);
+  if (ph > PREVIEW_MAX_H) {
+    ph = PREVIEW_MAX_H;
+    pw = Math.round((ph * dims[0]) / dims[1]);
+  }
+  const dpr = typeof window === "undefined" ? 1 : Math.min(2, window.devicePixelRatio || 1);
+  const [dw, dh] = dims;
+  React.useEffect(() => {
+    const cv = ref.current;
+    if (!cv || paused) return;
+    const ctx = cv.getContext("2d", { alpha: false });
+    if (!ctx) return;
+    const credits = creditsText(engine);
+    let stopped = false;
+    let pending = false;
+    const tick = () => {
+      if (stopped || pending || document.hidden) return;
+      pending = true;
+      void engine
+        .captureFrame((gl) => {
+          if (!stopped) composeFrame(ctx, gl, specRef.current, engine.simMs(), credits, [dw, dh]);
+        })
+        .finally(() => {
+          pending = false;
+        });
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => {
+      stopped = true;
+      window.clearInterval(id);
+    };
+  }, [engine, paused, dw, dh]);
+  return (
+    <figure className="record-preview">
+      <canvas ref={ref} width={Math.round(pw * dpr)} height={Math.round(ph * dpr)} style={{ width: pw, height: ph }} />
+      <figcaption className="small ui-muted">
+        Preview of the output ({dw} × {dh}), from the current view. The marked area on the globe is what is recorded; move the camera to frame it.
+      </figcaption>
+    </figure>
+  );
+}
 
 type Mode = "timelapse" | "live";
 
@@ -52,6 +111,18 @@ export function RecordDialog(p: RecordDialogProps) {
   const reverse = valid && endMs < startMs;
   const spec: OverlaySpec = { ...p.baseSpec, enabled: overlay, title, subtitle };
   const rendering = progress !== null;
+  // Output size; "As shown" follows the window.
+  const [resizeTick, setResizeTick] = React.useState(0);
+  React.useEffect(() => {
+    const onResize = () => setResizeTick((t) => t + 1);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const canvas = p.engine.viewer.scene.canvas;
+  const dims = React.useMemo<[number, number]>(
+    () => outputDims(canvas, size),
+    [canvas, size, resizeTick] // eslint-disable-line react-hooks/exhaustive-deps
+  );
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -102,7 +173,8 @@ export function RecordDialog(p: RecordDialogProps) {
   const liveSupported = LiveRecorder.supported();
 
   return (
-    <div className="modal" role="dialog" aria-modal="true" aria-label="Make a movie" onPointerDown={(e) => e.target === e.currentTarget && !rendering && p.onClose()}>
+    <div className="modal modal--framing" role="dialog" aria-label="Make a movie">
+      <CaptureGuide dims={dims} dim label={size === "window" ? `Recorded area: the whole view · ${dims[0]} × ${dims[1]}` : `Recorded area · ${dims[0]} × ${dims[1]}`} />
       <div className="modal__card glass">
         <header className="modal__head">
           <h2>Make a movie</h2>
@@ -163,6 +235,8 @@ export function RecordDialog(p: RecordDialogProps) {
             {!liveSupported && <Note tone="warn">This browser cannot record the screen. Use a time-lapse instead.</Note>}
           </>
         )}
+
+        <Preview engine={p.engine} spec={spec} dims={dims} paused={rendering} />
 
         <div className="modal__section">
           <Toggle label="Caption overlay" hint="title, UTC time, legend and credits" checked={overlay} onChange={setOverlay} disabled={rendering} />

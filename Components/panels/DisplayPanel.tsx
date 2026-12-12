@@ -1,5 +1,5 @@
 import React from "react";
-import type { BaseMap, DisplaySettings, OrbitMode, SkyMode } from "@/lib/engine";
+import type { BaseMap, DisplaySettings, OrbitMode, SkyMode, ViewMode } from "@/lib/engine";
 import type { ScenarioId } from "@/lib/scenarios/types";
 import { OrbitControl } from "./OrbitControl";
 import type { ColorMode } from "@/lib/colors";
@@ -22,7 +22,11 @@ export function DisplayPanel({
   scenario,
   orbitMode,
   onOrbitMode,
+  viewMode,
+  onViewMode,
 }: {
+  viewMode: ViewMode;
+  onViewMode: (v: ViewMode) => void;
   scenario: ScenarioId;
   orbitMode: OrbitMode;
   onOrbitMode: (v: OrbitMode) => void;
@@ -63,12 +67,28 @@ export function DisplayPanel({
       <Section title="Orbits">
         <OrbitControl scenario={scenario} value={orbitMode} onChange={onOrbitMode} />
         <p className="ui-muted small">
-          One revolution around the current time, drawn in the inertial (TEME) frame. Each scenario keeps its own choice.
+          One revolution around the current time: on the globe in the inertial (TEME) frame, on the map as the ground track (the path
+          beneath the object). Each scenario keeps its own choice.
           &ldquo;Filtered&rdquo; draws orbits only when the filter leaves 300 objects or fewer.
         </p>
       </Section>
 
       <Section title="Scene">
+        <Field label="View">
+          <Segmented<ViewMode>
+            value={viewMode}
+            onChange={onViewMode}
+            options={[
+              { value: "3d", label: "Globe (3D)" },
+              { value: "2d", label: "Map (2D)" },
+            ]}
+          />
+        </Field>
+        {viewMode === "2d" && (
+          <p className="ui-muted small">
+            Objects are drawn at the point beneath them, whatever their altitude; geostationary objects line up on the equator.
+          </p>
+        )}
         <Field label="Map">
           <Segmented<BaseMap>
             value={baseMaps.includes(display.baseMap) ? display.baseMap : "natural"}

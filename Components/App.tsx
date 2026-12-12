@@ -11,6 +11,7 @@ import {
   OrbitMode,
   SceneEngine,
   SensorDisplaySettings,
+  ViewMode,
 } from "@/lib/engine";
 import { RISK_COLORS, ReentryEvent, RiskTone, riskLabel, riskTone } from "@/lib/eusst";
 import { EMPTY_FILTERS, Filters, applyFilters } from "@/lib/filters";
@@ -41,6 +42,7 @@ import { MapTools } from "./MapTools";
 import { ObjectCard } from "./ObjectCard";
 import { ProfilePanel } from "./ProfilePanel";
 import { RecordDialog } from "./RecordDialog";
+import { CaptureGuide } from "./CaptureGuide";
 import { ScenarioBar } from "./ScenarioBar";
 import { SPEEDS, TimeBar, TimeTrack } from "./TimeBar";
 import { CountryPanel } from "./panels/CountryPanel";
@@ -73,6 +75,7 @@ const EMPTY_EUSST: EusstState = {
 };
 
 const CATALOG_OLD_MS = 3 * 86400e3; // warn when the element sets are older than this
+const VIEW_KEY = "ssc-view-mode";
 
 export default function App() {
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -143,6 +146,25 @@ export default function App() {
   });
   const orbitMode = orbitModes[scenario];
   const setOrbitMode = React.useCallback((m: OrbitMode) => setOrbitModes((prev) => ({ ...prev, [scenario]: m })), [scenario]);
+
+  // 3D globe or 2D map, remembered in this browser.
+  const [viewMode, setViewMode] = React.useState<ViewMode>(() => {
+    try {
+      return localStorage.getItem(VIEW_KEY) === "2d" ? "2d" : "3d";
+    } catch {
+      return "3d";
+    }
+  });
+  const flat = viewMode === "2d";
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(VIEW_KEY, viewMode);
+    } catch {
+      /* private mode: not remembered */
+    }
+  }, [viewMode]);
+  /** Frames the current scenario for the current view (set below, once its inputs exist). */
+  const frameScenario = React.useRef<() => void>(() => undefined);
 
   // Re-entry scenario
   const [eusst, setEusst] = React.useState<EusstState>(EMPTY_EUSST);
@@ -261,6 +283,14 @@ export default function App() {
     engine.setScenario(scenario);
     if (scenario === "sensor") engine.flyToSensor();
   }, [engine, catalog, scenario]);
+
+  // Switch the view and frame the scenario again (a globe view makes no sense on the map and vice versa).
+  React.useEffect(() => {
+    if (!engine || !catalog || engine.currentViewMode === viewMode) return;
+    setFollow(false);
+    engine.setViewMode(viewMode);
+    frameScenario.current();
+  }, [engine, catalog, viewMode]);
 
   // Country borders: needed by the country and re-entry scenarios.
   React.useEffect(() => {
@@ -739,9 +769,17 @@ export default function App() {
   const hoverObj = catalog && hover ? catalog.objects[hover.i] : null;
   const scenarioInfo = SCENARIOS.find((s) => s.id === scenario)!;
   const tabs = scenario === "catalogue" ? BASE_TABS : [{ id: "scenario" as Tab, label: scenarioInfo.short }, ...BASE_TABS];
-  const profileShown = scenario === "country" && !!countryOv && showProfile;
+  const profileShown = scenario === "country" && !!countryOv && showProfile && !flat;
   const catalogAgeMs = catalog ? nowMin * 60000 - catalog.medianEpochMs : 0;
   const eusstTone = eusstAgeTone(eusst.dataset, nowMin * 60000);
+
+  frameScenario.current = () => {
+    if (!engine) return;
+    if (scenario === "country") countryOv?.flyTo(flat ? "top" : "side", countryLocked);
+    else if (scenario === "sensor") engine.flyToSensor();
+    else if (scenario === "reentry" && selectedMatch) reentryOv?.flyToSelected();
+    else engine.flyHome();
+  };
 
   const mapSecond =
     scenario === "country"
@@ -751,7 +789,7 @@ export default function App() {
         : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
 
   return (
-    <div className="app">
+    <div className={`app${movieOpen ? " app--framing" : ""}`}>
       <div ref={containerRef} className="viewer" />
 
       {status.phase !== "ready" && (
@@ -867,6 +905,7 @@ export default function App() {
                   )}
                   {tab === "scenario" && scenario === "country" && (
                     <CountryPanel
+                      flat={flat}
                       units={units}
                       unitsError={unitsError}
                       unitId={countryUnit?.id ?? countryId}
@@ -946,6 +985,8 @@ export default function App() {
                       scenario={scenario}
                       orbitMode={orbitMode}
                       onOrbitMode={setOrbitMode}
+                      viewMode={viewMode}
+                      onViewMode={setViewMode}
                     />
                   )}
                   {tab === "data" && (
@@ -970,6 +1011,8 @@ export default function App() {
               if (scenario === "country") setCountryLocked(false);
             }}
             second={mapSecond}
+            viewMode={viewMode}
+            onViewMode={setViewMode}
           />
 
           {banner && (
@@ -1055,6 +1098,8 @@ export default function App() {
               {toast.text}
             </div>
           )}
+
+          {live && !movieOpen && live.rec.dims[0] > 0 && <CaptureGuide dims={live.rec.dims} dim={false} />}
 
           {movieOpen && engine && range && (
             <RecordDialog

@@ -29,12 +29,15 @@ import { eigenSym3, positionCovarianceAfter } from "./od";
 import type { BackendPreference, Propagator } from "./propagator";
 import type { OverlayFrame, ScenarioId, ScenarioOverlay } from "./scenarios/types";
 import { SensorConfig, SensorSimulation } from "./sensor";
+import { installFast2dPointProjection, keepPointBuffersStreaming } from "./cesiumPerf";
 
 /** "scenario": the scenario's own set (observed objects, objects over the country, re-entry objects). */
 export type OrbitMode = "none" | "selected" | "filtered" | "scenario";
 export type EllipsoidMode = "off" | "selected" | "recent";
 export type SkyMode = "realistic" | "default" | "off";
 export type BaseMap = "tiles" | "natural" | "ion";
+/** "3d": the globe. "2d": a flat map (objects at their sub-satellite points, orbits as ground tracks). */
+export type ViewMode = "3d" | "2d";
 
 export interface DisplaySettings {
   dotSize: number;
@@ -78,6 +81,7 @@ export interface SelectedDetails {
 export interface EngineSnapshot {
   ready: boolean;
   scenario: ScenarioId;
+  viewMode: ViewMode;
   backend: string;
   objects: number;
   shown: number;
@@ -172,6 +176,8 @@ export class SceneEngine {
   private displayMs = 0;
   private positionsDirty = false;
   private readonly temeToFixed = Cesium.Matrix4.clone(Cesium.Matrix4.IDENTITY);
+  private readonly identity = Cesium.Matrix4.clone(Cesium.Matrix4.IDENTITY);
+  private viewMode: ViewMode = "3d";
   private rotC = 1;
   private rotS = 0;
 
@@ -294,6 +300,8 @@ export class SceneEngine {
     this.points = scene.primitives.add(
       new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE_AND_TRANSLUCENT })
     );
+    keepPointBuffersStreaming(this.points);
+    installFast2dPointProjection();
     this.orbits = scene.primitives.add(new Cesium.PolylineCollection());
     this.forLines = scene.primitives.add(new Cesium.PolylineCollection());
     this.forLabels = scene.primitives.add(new Cesium.LabelCollection());
@@ -404,6 +412,7 @@ export class SceneEngine {
     }
     this.applyColors();
     this.updateSelection();
+    this.followOnMap();
     this.updateOrbits();
     this.updateEllipsoids();
     if (pv && this.overlay?.update) {
@@ -607,11 +616,17 @@ export class SceneEngine {
     m[1] = -this.rotS;
     m[4] = this.rotS;
     m[5] = this.rotC;
-    const mm = this.temeToFixed;
+    // 3D: TEME positions, rotated on the GPU by the model matrix. 2D: Cesium projects
+    // every point on the CPU and rebuilds the whole buffer whenever the model matrix
+    // changes, so the rotation is applied here and the matrix stays the identity.
+    const flat = this.viewMode === "2d";
+    const mm = flat ? this.identity : this.temeToFixed;
     this.points.modelMatrix = mm;
     this.orbits.modelMatrix = mm;
     this.selPoints.modelMatrix = mm;
     this.selLabels.modelMatrix = mm;
+    const c = this.rotC;
+    const s = this.rotS;
 
     const p = new Cesium.Cartesian3();
     const list = this.pointList;
@@ -625,8 +640,14 @@ export class SceneEngine {
       this.valid[i] = ok;
       const show = ok & (this.filterMask[i] | (force && force(i) ? 1 : 0)) & (vis && !vis(i) ? 0 : 1);
       if (show) {
-        p.x = x * 1000;
-        p.y = pv[o + 1] * 1000;
+        const y = pv[o + 1];
+        if (flat) {
+          p.x = (c * x + s * y) * 1000;
+          p.y = (-s * x + c * y) * 1000;
+        } else {
+          p.x = x * 1000;
+          p.y = y * 1000;
+        }
         p.z = pv[o + 2] * 1000;
         list[i].position = p;
         shownCount++;
@@ -1166,9 +1187,34 @@ export class SceneEngine {
   }
 
   setFollow(follow: boolean) {
+    const start = follow && !this.follow;
     this.follow = follow && this.selected !== null;
     if (this.follow) this.unlockCamera();
-    this.viewer.trackedEntity = this.follow ? this.followEntity : undefined;
+    // 3D: Cesium's entity tracking (orbit around the object). 2D: its tracking zooms in
+    // to street level, so the map is panned to the object instead (see followOnMap).
+    const onMap = this.viewMode === "2d";
+    this.viewer.trackedEntity = this.follow && !onMap ? this.followEntity : undefined;
+    if (this.follow && onMap && start) {
+      const c = this.selectedCartographic();
+      if (c) this.viewer.camera.setView({ destination: Cesium.Cartesian3.fromRadians(c.longitude, c.latitude, 9e6) });
+    }
+  }
+
+  private selectedCartographic(): Cesium.Cartographic | undefined {
+    const p = this.selectedFixedPosition();
+    return p ? Cesium.Cartographic.fromCartesian(p) : undefined;
+  }
+
+  /** 2D follow: keeps the map centred on the selected object at the user's zoom. */
+  private followOnMap() {
+    if (!this.follow || this.viewMode !== "2d") return;
+    const c = this.selectedCartographic();
+    if (!c) return;
+    // The 2D camera position is in map coordinates (easting, northing, height); the
+    // zoom lives in the frustum, so moving x and y pans without zooming.
+    const proj = this.viewer.scene.mapProjection.project(c);
+    const cam = this.viewer.camera;
+    cam.position = new Cesium.Cartesian3(proj.x, proj.y, cam.position.z);
   }
 
   private selectedTeme(): [number, number, number, number, number, number] | null {
@@ -1197,7 +1243,7 @@ export class SceneEngine {
       this.selLabel.show = false;
       return;
     }
-    const p = new Cesium.Cartesian3(s[0] * 1000, s[1] * 1000, s[2] * 1000);
+    const p = this.viewMode === "2d" ? this.selectedFixedPosition()! : new Cesium.Cartesian3(s[0] * 1000, s[1] * 1000, s[2] * 1000);
     this.selMarker.position = p;
     this.selMarker.show = true;
     this.selLabel.position = p;
@@ -1227,7 +1273,12 @@ export class SceneEngine {
   private updateOrbits() {
     const prop = this.prop;
     if (!prop || !this.displayPV) return;
-    const stale = Math.abs(this.displayMs - this.orbitTimeMs) > 3 * 3600e3;
+    // 3D: inertial orbits (rotated with the Earth by the model matrix), redrawn when
+    // hours old. 2D: ground tracks, which are tied to the times they cover: redrawn
+    // after 10 min of simulated time (at most ~3 times a second).
+    const flat = this.viewMode === "2d";
+    const age = Math.abs(this.displayMs - this.orbitTimeMs);
+    const stale = flat ? age > 10 * 60e3 && performance.now() - this.orbitTimeWall > 300 : age > 3 * 3600e3;
     const observedTick =
       this.display.orbitMode === "scenario" && this.scenario === "sensor" && this.sensorRunning && performance.now() - this.orbitTimeWall > 3000;
     if (!this.orbitsDirty && !stale && !observedTick) return;
@@ -1245,10 +1296,24 @@ export class SceneEngine {
     for (const i of ids) {
       const o = this.objects[i];
       const path = prop.orbitPath(i, this.displayMs, o.periodMin, ORBIT_SAMPLES);
+      // Sample times of orbitPath: one period (at most 2 days) centred on now.
+      const spanMs = Math.min(o.periodMin, 2880) * 60e3;
+      const t0 = this.displayMs - spanMs / 2;
       const positions: Cesium.Cartesian3[] = [];
       for (let k = 0; k < ORBIT_SAMPLES; k++) {
         const x = path[k * 3];
-        if (x === x) positions.push(new Cesium.Cartesian3(x * 1000, path[k * 3 + 1] * 1000, path[k * 3 + 2] * 1000));
+        if (x !== x) continue;
+        const y = path[k * 3 + 1];
+        const z = path[k * 3 + 2];
+        if (flat) {
+          // Earth-fixed at the sample's own time: the ground track.
+          const th = gmst(t0 + (spanMs * k) / (ORBIT_SAMPLES - 1));
+          const c = Math.cos(th);
+          const sn = Math.sin(th);
+          positions.push(new Cesium.Cartesian3((c * x + sn * y) * 1000, (-sn * x + c * y) * 1000, z * 1000));
+        } else {
+          positions.push(new Cesium.Cartesian3(x * 1000, y * 1000, z * 1000));
+        }
       }
       if (positions.length < 2) continue;
       const isSel = i === this.selected;
@@ -1258,13 +1323,14 @@ export class SceneEngine {
         c = isSel ? C_SELECT.withAlpha(0.9) : (unpack(key, new Cesium.Color()) as Cesium.Color).withAlpha(0.4);
         colors.set(key, c);
       }
-      this.orbits.add({ positions, width: isSel ? 2 : 1, material: Cesium.Material.fromType("Color", { color: c }) });
+      this.orbits.add({ positions, width: (isSel ? 2 : 1) * (flat ? 1.25 : 1), material: Cesium.Material.fromType("Color", { color: c }) });
     }
   }
   private ellipsoidCandidates(): number[] {
     const s = this.sensor;
     const mode = this.sensorDisplay.ellipsoidMode;
-    if (!s || !s.odEnabled || !s.covTimeMs || mode === "off" || !this.sensorShown) return [];
+    // Uncertainty ellipsoids are volumes around the object: 3D only.
+    if (!s || !s.odEnabled || !s.covTimeMs || mode === "off" || !this.sensorShown || this.viewMode === "2d") return [];
     const has = (i: number) => s.covTimeMs![i] === s.covTimeMs![i];
     if (mode === "selected") return this.selected !== null && has(this.selected) ? [this.selected] : [];
     const ids: number[] = [];
@@ -1371,12 +1437,36 @@ export class SceneEngine {
   }
 
   // -------------------------------------------------------------------------
+  // 3D globe or 2D map
+
+  get currentViewMode(): ViewMode {
+    return this.viewMode;
+  }
+
+  /** Switches between the globe and the flat map (instantly: a morph animation of 33,000 moving points is not worth its cost). */
+  setViewMode(mode: ViewMode) {
+    if (mode === this.viewMode || this.destroyed) return;
+    this.setFollow(false);
+    this.unlockCamera();
+    this.viewMode = mode;
+    const scene = this.viewer.scene;
+    if (mode === "2d") scene.morphTo2D(0);
+    else scene.morphTo3D(0);
+    this.positionsDirty = true;
+    this.orbitsDirty = true;
+    this.ellipsoidListTime = 0;
+    this.rebuildSensorOverlay();
+    this.overlay?.setViewMode?.(mode);
+  }
+
+  // -------------------------------------------------------------------------
   // Camera
 
   flyHome(duration = 1.5) {
     this.setFollow(false);
     this.unlockCamera();
-    this.viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(15, -25, 3.2e7), duration });
+    if (this.viewMode === "2d") this.viewer.camera.flyTo({ destination: Cesium.Rectangle.fromDegrees(-180, -82, 180, 82), duration });
+    else this.viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(15, -25, 3.2e7), duration });
   }
 
   flyToSensor() {
@@ -1384,6 +1474,22 @@ export class SceneEngine {
     this.setFollow(false);
     this.unlockCamera();
     const site = this.sensor.config.site;
+    if (this.viewMode === "2d") {
+      // 60° of latitude around the site, kept on the map (a polar site sits near its
+      // bottom edge), with the screen's aspect ratio so that nothing beyond the map shows.
+      const canvas = this.viewer.scene.canvas;
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      let south = site.latDeg - 30;
+      let north = site.latDeg + 30;
+      if (south < -89.9) [south, north] = [-89.9, -29.9];
+      if (north > 89.9) [south, north] = [29.9, 89.9];
+      const halfLon = Math.min(180, (aspect * (north - south)) / 2);
+      this.viewer.camera.flyTo({
+        destination: Cesium.Rectangle.fromDegrees(site.lonDeg - halfLon, south, site.lonDeg + halfLon, north),
+        duration: 1.8,
+      });
+      return;
+    }
     const center = Cesium.Cartesian3.fromDegrees(site.lonDeg, site.latDeg, 0);
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 1), {
       offset: new Cesium.HeadingPitchRange(0, -40 * DEG, 1.6e7),
@@ -1395,6 +1501,12 @@ export class SceneEngine {
     const p = this.selectedFixedPosition();
     if (!p) return;
     this.unlockCamera();
+    if (this.viewMode === "2d") {
+      const carto = Cesium.Cartographic.fromCartesian(p);
+      if (!carto) return;
+      this.viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromRadians(carto.longitude, carto.latitude, 7e6), duration: 1.5 });
+      return;
+    }
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(p, 1), {
       offset: new Cesium.HeadingPitchRange(0, -35 * DEG, 4e6),
       duration: 1.5,
@@ -1455,6 +1567,7 @@ export class SceneEngine {
     const sunEl = this.ground ? sunElevationAt(this.ground, simMs) / DEG : NaN;
     const total = this.sampledMs + this.skippedMs;
     return {
+      viewMode: this.viewMode,
       ready: this.ready,
       scenario: this.scenario,
       backend: this.backendLabel(),

@@ -28,16 +28,31 @@ const ICONS: Record<MapToolIcon, React.ReactNode> = {
   ),
 };
 
-/** Camera shortcuts in the top-right corner: global view and a scenario view. */
+/** Camera shortcuts in the top-right corner: globe or map, global view and a scenario view. */
 export function MapTools({
   onHome,
   second,
+  viewMode,
+  onViewMode,
 }: {
   onHome: () => void;
   second: { icon: MapToolIcon; title: string; onClick: () => void; disabled?: boolean } | null;
+  viewMode: "3d" | "2d";
+  onViewMode: (v: "3d" | "2d") => void;
 }) {
+  const toMap = viewMode === "3d";
+  const viewTitle = toMap ? "Switch to the flat map (2D)" : "Switch to the globe (3D)";
   return (
     <div className="map-tools" role="toolbar" aria-label="Camera">
+      <button
+        type="button"
+        className="map-tools__btn map-tools__btn--text glass"
+        onClick={() => onViewMode(toMap ? "2d" : "3d")}
+        title={viewTitle}
+        aria-label={viewTitle}
+      >
+        {toMap ? "2D" : "3D"}
+      </button>
       <button type="button" className="map-tools__btn glass" onClick={onHome} title="Global view" aria-label="Global view">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M3 10.5 12 3l9 7.5" />

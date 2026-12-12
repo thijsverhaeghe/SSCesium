@@ -11,6 +11,8 @@ const QUICK = ["BE", "NL", "LU", "FR", "DE", "GB"];
 const STEPS = [10, 30, 60];
 
 export interface CountryPanelProps {
+  /** 2D map: no side view, camera lock, profile or column. */
+  flat: boolean;
   units: CountryUnit[] | null;
   unitsError: string | null;
   unitId: string;
@@ -103,16 +105,32 @@ export function CountryPanel(p: CountryPanelProps) {
             {unit && !filtered.includes(unit) && <option value={unit.id}>{unit.name}</option>}
           </select>
         </div>
-        <div className="btn-row">
-          <Button onClick={() => p.onView("top")} title="Look straight down at the country">
-            Top view
-          </Button>
-          <Button onClick={() => p.onView("side")} variant="primary" title="Look at the column from the side: altitudes become visible">
-            Side view
-          </Button>
-        </div>
-        <Toggle label="Keep the camera on the country" hint="rotate and zoom around it; cannot pan away" checked={p.locked} onChange={p.onLocked} />
-        <Toggle label="Altitude profile" hint="2D side view across the country, as seen from the camera" checked={p.showProfile} onChange={p.onProfile} />
+        {p.flat ? (
+          <>
+            <div className="btn-row">
+              <Button onClick={() => p.onView("top")} variant="primary" title="Show the country on the map">
+                Show the country
+              </Button>
+            </div>
+            <p className="ui-muted small">
+              Flat map: objects are shown at the point beneath them, with their altitude in the label. The side view, the camera lock, the
+              altitude profile and the column need the 3D globe.
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="btn-row">
+              <Button onClick={() => p.onView("top")} title="Look straight down at the country">
+                Top view
+              </Button>
+              <Button onClick={() => p.onView("side")} variant="primary" title="Look at the column from the side: altitudes become visible">
+                Side view
+              </Button>
+            </div>
+            <Toggle label="Keep the camera on the country" hint="rotate and zoom around it; cannot pan away" checked={p.locked} onChange={p.onLocked} />
+            <Toggle label="Altitude profile" hint="2D side view across the country, as seen from the camera" checked={p.showProfile} onChange={p.onProfile} />
+          </>
+        )}
       </Section>
 
       <Section title="Now over the country" aside={<span className="ui-muted small">{fmtInt(inside.length)}</span>}>
@@ -246,7 +264,12 @@ export function CountryPanel(p: CountryPanelProps) {
             ]}
           />
         </Field>
-        <Toggle label="Column" hint="translucent volume up to the altitude limit" checked={p.settings.showColumn} onChange={(v) => p.onSettings({ showColumn: v })} />
+        <Toggle
+          label="Column"
+          hint={p.flat ? "translucent volume up to the altitude limit (3D globe only)" : "translucent volume up to the altitude limit"}
+          checked={p.settings.showColumn}
+          onChange={(v) => p.onSettings({ showColumn: v })}
+        />
         <Toggle label="Labels" hint="name and altitude of objects over the country" checked={p.settings.showLabels} onChange={(v) => p.onSettings({ showLabels: v })} />
         <Field label="Orbits">
           <OrbitControl scenario="country" value={p.orbitMode} onChange={p.onOrbitMode} />

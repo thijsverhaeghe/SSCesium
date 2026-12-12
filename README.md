@@ -55,9 +55,21 @@ of a country, and EU SST re-entry predictions.
 - **Screenshots and movies.** The camera button saves a PNG. The film button makes either a
   *time-lapse*, rendered frame by frame between two times (smooth at any speed, MP4/H.264
   through WebCodecs, WebM where H.264 is unavailable), or a *live recording* of the screen
-  while you play. An optional caption adds a title, the UTC time, a legend and credits.
-- **Map buttons.** Top right: the house returns to the global view; the second button
-  flies to the scenario's view (sensor, country or selected re-entry).
+  while you play. An optional caption adds a title, the UTC time, a legend and credits; it
+  is laid out for the frame's shape (landscape, square or portrait). While the movie dialog
+  is open the panels are hidden, the recorded area is marked on the view (the camera stays
+  usable to frame it) and a live preview shows the output frame.
+- **Globe or flat map.** The *2D* button (top right) or *View* in the Display tab switches
+  between the 3D globe and a flat world map (equirectangular). The choice is remembered.
+  On the map every object is drawn at the point on the ground below it, and orbits are drawn
+  as ground tracks (one period, centred on the current time). *Follow* keeps the object in
+  the middle of the map without changing the zoom. Some views exist only on the globe: the
+  country column, *Side view*, *Keep the camera on the country*, the altitude profile and
+  the uncertainty ellipsoids. The sensor's field of regard, country borders and labels,
+  and the re-entry corridor are drawn on both.
+- **Map buttons.** Top right: *2D*/*3D* switches between the map and the globe; the house
+  returns to the global view; the last button flies to the scenario's view (sensor, country
+  or selected re-entry).
 
 ## Sensor model (indicative, not operational)
 
@@ -227,10 +239,11 @@ vercel.json               Vercel Cron schedule for the EU SST refresh
 lib/eusstServer.ts        EU SST sign-in, download and storage (server only)
 lib/eusst.ts              EU SST data model and conversion from the API
 Components/App.tsx        state, boot sequence, scenarios, layout
-Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, ProfilePanel.tsx
+Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, ProfilePanel.tsx
 Components/panels/*       scenario tabs (Sensor, Country, Re-entries) and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
-                          scenario overlays, background scans, frame capture
+                          scenario overlays, background scans, frame capture, 3D/2D view
+lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
 lib/scenarios/*           country and re-entry overlays (drawing, classification, camera)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
@@ -253,6 +266,21 @@ by `CopyWebpackPlugin` in `next.config.js`. Every copy pattern there must carry
 Cesium's Gaussian-splat decoder (`@spz-loader/core`) is replaced by a stub
 (`lib/stubs/spz-loader.js`). The real package embeds its WebAssembly as a string, and
 Next's minifier turns that string into invalid JavaScript, which breaks the production bundle.
+
+`lib/cesiumPerf.ts` changes two internals of Cesium's `PointPrimitiveCollection`, so check
+it when upgrading Cesium:
+
+- **Buffers stay in streaming mode.** Cesium picks a buffer type for each point property from
+  what changed since the last rebuild. When positions change every frame but other properties
+  only now and then, that choice flips and the whole buffer of 33,000 points is rebuilt, which
+  took about 40% of the frame time. The fix keeps every buffer in streaming mode, so only the
+  changed values are uploaded (3D: from about 40 to 60 frames per second).
+- **Faster map projection in 2D.** On the flat map Cesium converts every point to latitude
+  and longitude on the CPU each time positions change. The fix uses a closed-form formula
+  (Bowring), which agrees with Cesium's result to within a few centimetres.
+
+Both are applied only if the internals they rely on are found; otherwise Cesium's own code
+runs unchanged.
 
 ## Country borders
 

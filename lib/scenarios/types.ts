@@ -42,6 +42,8 @@ export interface ScenarioOverlay {
   orbitCandidates?(): number[];
   /** Every frame, after the points were updated. */
   update?(frame: OverlayFrame): void;
+  /** The view switched between the 3D globe and the 2D map. */
+  setViewMode?(mode: "3d" | "2d"): void;
   /** Maps a Cesium pick result from the overlay's own primitives to a catalogue index. */
   pick?(picked: unknown): number | null;
   destroy(): void;

@@ -331,6 +331,7 @@ export function SensorPanel({
                 ]}
               />
             </Field>
+            {snap?.viewMode === "2d" && <p className="ui-muted small">Uncertainty ellipsoids are volumes: they are drawn on the 3D globe only.</p>}
             <Slider
               label="Ellipsoid exaggeration"
               value={view.ellipsoidScale}

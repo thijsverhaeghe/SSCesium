@@ -77,6 +77,8 @@ export class CountryOverlay implements ScenarioOverlay {
   private readonly engine: SceneEngine;
   private settings: CountrySettings;
   private destroyed = false;
+  /** 2D map: no column, ruler or drop lines (they only make sense with altitude). */
+  private flat: boolean;
 
   // Geometry of the country centre (unit vectors, Earth fixed)
   private readonly C: [number, number, number];
@@ -115,6 +117,7 @@ export class CountryOverlay implements ScenarioOverlay {
     this.engine = engine;
     this.unit = unit;
     this.settings = { ...settings };
+    this.flat = engine.currentViewMode === "2d";
     const lat = unit.center.lat * DEG;
     const lon = unit.center.lon * DEG;
     this.C = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)];
@@ -133,6 +136,15 @@ export class CountryOverlay implements ScenarioOverlay {
 
   get currentSettings(): CountrySettings {
     return this.settings;
+  }
+
+  setViewMode(mode: "3d" | "2d") {
+    const flat = mode === "2d";
+    if (flat === this.flat) return;
+    this.flat = flat;
+    this.buildPrimitives();
+    if (flat) for (const d of this.dropPool) d.show = false;
+    if (this.lastFrame) this.update({ ...this.lastFrame, positionsChanged: true });
   }
 
   setSettings(next: CountrySettings) {
@@ -166,6 +178,7 @@ export class CountryOverlay implements ScenarioOverlay {
     this.lines.removeAll();
     this.labels.removeAll();
     const { unit, settings } = this;
+    const showColumn = settings.showColumn && !this.flat;
     const fill = new Cesium.Color(1, 0.62, 0.11, 0.2);
     const groundInstances: Cesium.GeometryInstance[] = [];
     const columnInstances: Cesium.GeometryInstance[] = [];
@@ -179,7 +192,7 @@ export class CountryOverlay implements ScenarioOverlay {
           attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(fill) },
         })
       );
-      if (settings.showColumn) {
+      if (showColumn) {
         columnInstances.push(
           new Cesium.GeometryInstance({
             geometry: new Cesium.PolygonGeometry({
@@ -200,10 +213,10 @@ export class CountryOverlay implements ScenarioOverlay {
       const topLine: Cesium.Cartesian3[] = [];
       for (let k = 0; k < ring.length; k += 2) {
         groundLine.push(Cesium.Cartesian3.fromDegrees(ring[k], ring[k + 1], 2000));
-        if (settings.showColumn) topLine.push(Cesium.Cartesian3.fromDegrees(ring[k], ring[k + 1], top));
+        if (showColumn) topLine.push(Cesium.Cartesian3.fromDegrees(ring[k], ring[k + 1], top));
       }
       this.lines.add({ positions: groundLine, width: 2, material: Cesium.Material.fromType("Color", { color: C_INSIDE.withAlpha(0.95) }) });
-      if (settings.showColumn) {
+      if (showColumn) {
         this.lines.add({ positions: topLine, width: 1.5, material: Cesium.Material.fromType("Color", { color: C_INSIDE.withAlpha(0.6) }) });
       }
     }
@@ -227,7 +240,7 @@ export class CountryOverlay implements ScenarioOverlay {
         })
       );
     }
-    if (settings.showColumn) this.buildRuler(top);
+    if (showColumn) this.buildRuler(top);
     // Country name on the ground.
     this.labels.add({
       position: Cesium.Cartesian3.fromDegrees(unit.center.lon, unit.center.lat, 3000),
@@ -417,8 +430,12 @@ export class CountryOverlay implements ScenarioOverlay {
     const show = this.settings.showLabels;
     const list = show ? this.insideList.slice(0, MAX_LABELS) : [];
     while (this.dropPool.length < list.length) {
+      // Start on the ground, not at the Earth's centre: Cesium's 2D projection of polylines
+      // (hidden ones included) fails on a point that has no latitude and longitude.
+      const g0 = Cesium.Cartesian3.fromDegrees(this.unit.center.lon, this.unit.center.lat, 0);
+      const g1 = Cesium.Cartesian3.fromDegrees(this.unit.center.lon, this.unit.center.lat, 1000);
       this.dropPool.push(
-        this.drops.add({ positions: [Cesium.Cartesian3.ZERO, Cesium.Cartesian3.UNIT_X], width: 1, material: Cesium.Material.fromType("Color", { color: C_INSIDE.withAlpha(0.7) }) })
+        this.drops.add({ positions: [g0, g1], width: 1, show: false, material: Cesium.Material.fromType("Color", { color: C_INSIDE.withAlpha(0.7) }) })
       );
       this.labelPool.push(
         this.objLabels.add({
@@ -449,8 +466,12 @@ export class CountryOverlay implements ScenarioOverlay {
       const y = pv[o + 1];
       const z = pv[o + 2];
       const pos = new Cesium.Cartesian3((c * x + s * y) * 1000, (-s * x + c * y) * 1000, z * 1000);
-      drop.positions = [pos, Cesium.Cartesian3.fromDegrees(it.lonDeg, it.latDeg, 0)];
-      drop.show = true;
+      if (this.flat) {
+        drop.show = false;
+      } else {
+        drop.positions = [pos, Cesium.Cartesian3.fromDegrees(it.lonDeg, it.latDeg, 0)];
+        drop.show = true;
+      }
       label.position = pos;
       label.text = `${objects[it.i].name}  ${Math.round(it.altKm).toLocaleString("en-US")} km`;
       label.show = true;
@@ -603,10 +624,14 @@ export class CountryOverlay implements ScenarioOverlay {
     };
   }
 
-  /** Flies to a top or side view; with `lock`, the camera stays centred on the country. */
+  /** Flies to a top or side view; with `lock`, the camera stays centred on the country. On the 2D map: the country from above. */
   flyTo(view: "top" | "side", lock: boolean, headingRad = 0) {
     const cam = this.engine.viewer.camera;
     this.engine.unlockCamera();
+    if (this.flat) {
+      cam.flyTo({ destination: this.mapRectangle(), duration: 1.4 });
+      return;
+    }
     const { frame, center, hpr } = this.cameraTarget(view, headingRad);
     cam.flyToBoundingSphere(new Cesium.BoundingSphere(center, 1), {
       offset: hpr,
@@ -617,10 +642,24 @@ export class CountryOverlay implements ScenarioOverlay {
     });
   }
 
-  /** Locks the camera on the country from where it is now (or unlocks it). */
+  /** The country and its surroundings on the 2D map. */
+  private mapRectangle(): Cesium.Rectangle {
+    const rDeg = Math.max(0.6, (this.unit.radiusRad * 180) / Math.PI);
+    const lat = this.unit.center.lat;
+    const halfLat = rDeg * 2.6;
+    const halfLon = Math.min(180, halfLat / Math.max(0.2, Math.cos(lat * DEG)));
+    return Cesium.Rectangle.fromDegrees(
+      this.unit.center.lon - halfLon,
+      Math.max(-89.9, lat - halfLat),
+      this.unit.center.lon + halfLon,
+      Math.min(89.9, lat + halfLat)
+    );
+  }
+
+  /** Locks the camera on the country from where it is now (or unlocks it). Not on the 2D map. */
   setLocked(lock: boolean) {
     const cam = this.engine.viewer.camera;
-    if (!lock) {
+    if (!lock || this.flat) {
       this.engine.unlockCamera();
       return;
     }
