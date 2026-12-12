@@ -53,6 +53,29 @@ export interface CatalogMetadata {
 // ---------------------------------------------------------------------------
 // TLE parsing
 
+// Alpha-5: catalogue numbers above 99,999 are written with a leading letter
+// (A = 10 … Z = 33, skipping I and O), e.g. "A0001" = 100001.
+const ALPHA5 = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/** NORAD catalogue number from the 5-character TLE field (plain or Alpha-5). */
+export function parseNoradField(field: string): number {
+  const f = field.trim();
+  if (/^\d+$/.test(f)) return parseInt(f, 10);
+  const k = ALPHA5.indexOf(f.charAt(0).toUpperCase());
+  if (k < 0 || !/^\d{4}$/.test(f.slice(1))) return NaN;
+  return (k + 10) * 10000 + parseInt(f.slice(1), 10);
+}
+
+/**
+ * SGP4 libraries only accept digits in the catalogue-number field. Letters
+ * count as 0 in the TLE checksum, so replacing the Alpha-5 letter with "0"
+ * keeps the line valid; the real number is kept in SpaceObject.norad.
+ */
+function sgp4SafeLine(line: string): string {
+  const c = line.charAt(2);
+  return c >= "A" && c <= "Z" ? `${line.slice(0, 2)}0${line.slice(3)}` : line;
+}
+
 function tleEpochMs(line1: string): number {
   const yy = parseInt(line1.substring(18, 20), 10);
   const day = parseFloat(line1.substring(20, 32));
@@ -104,7 +127,7 @@ function buildObject(
   line2: string,
   meta?: [string, string, string, string, string]
 ): SpaceObject | null {
-  const norad = parseInt(line1.substring(2, 7), 10);
+  const norad = parseNoradField(line1.substring(2, 7));
   const epochMs = tleEpochMs(line1);
   const inclination = parseFloat(line2.substring(8, 16));
   const eccentricity = parseFloat(`0.${line2.substring(26, 33).trim()}`);
@@ -126,8 +149,8 @@ function buildObject(
     country: meta?.[1] || "",
     rcs: normaliseRcs(meta?.[2]),
     launch: meta?.[3] || "",
-    line1,
-    line2,
+    line1: sgp4SafeLine(line1),
+    line2: sgp4SafeLine(line2),
     epochMs,
     meanMotion,
     inclination,
@@ -149,7 +172,7 @@ export function parseCatalog(text: string, source: string, metadata?: CatalogMet
     if (!(l1.startsWith("1 ") && l2.startsWith("2 ") && l1.length >= 63 && l2.length >= 63)) continue;
     const prev = i > 0 ? lines[i - 1].trim() : "";
     const name = prev && !prev.startsWith("1 ") && !prev.startsWith("2 ") ? prev : "";
-    const norad = String(parseInt(l1.substring(2, 7), 10));
+    const norad = String(parseNoradField(l1.substring(2, 7)));
     const obj = buildObject(0, name, l1, l2, metadata?.objects[norad]);
     i++;
     if (!obj) continue;
@@ -200,7 +223,7 @@ export function gpRecordsToCatalogFiles(records: GpRecord[], generated: string, 
   const meta: CatalogMetadata = { version: 1, generated, source, objects: {} };
   for (const r of records) {
     if (!r.TLE_LINE1 || !r.TLE_LINE2) continue;
-    const norad = String(parseInt(String(r.NORAD_CAT_ID ?? r.TLE_LINE1.substring(2, 7)), 10));
+    const norad = String(r.NORAD_CAT_ID != null ? parseInt(String(r.NORAD_CAT_ID), 10) : parseNoradField(r.TLE_LINE1.substring(2, 7)));
     const line0 = r.TLE_LINE0 || `0 ${r.OBJECT_NAME ?? norad}`;
     out.push(line0, r.TLE_LINE1, r.TLE_LINE2);
     meta.objects[norad] = [

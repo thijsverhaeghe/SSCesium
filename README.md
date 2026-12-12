@@ -2,30 +2,62 @@
 
 A browser viewer for the full Space-Track catalogue. Every object is propagated with
 SGP4 on the GPU ([sgp4.gl](https://github.com/Kayhan-Space/sgp4gl)) and drawn as a dot
-on a CesiumJS globe. The viewer also simulates the optical sensor at Utsteinen, Antarctica
-(station 818): which objects it can observe and how well it constrains their orbits.
+on a CesiumJS globe. Four scenarios share the same catalogue, filters and display settings:
+the whole catalogue, the optical sensor at Utsteinen, Antarctica (station 818), overflights
+of a country, and EU SST re-entry predictions.
 
 ![Viewer](./demo.png)
 
 ## Features
 
-- **Whole catalogue live.** About 30,000 objects are propagated each frame. WebGPU is
-  used if available, otherwise WebGL; the CPU path (WebAssembly) runs in a pool of Web Workers.
-- **Objects tab.** Search by name, NORAD id or COSPAR id. Filter by object type, orbit
-  regime and country/owner. Sort the scrolling list (virtualised, arrow keys work) and
-  click an object for its details.
-- **Display tab.** Set the dot size, colour by type, regime or country, and choose which
-  orbit tracks to draw. Change the base map (satellite imagery by default) and its brightness,
-  day/night lighting and the star background.
-- **Sensor tab.** Shows the field of regard (FOR) of the zenith-pointing sensor and runs
-  the colouring simulation, with an optional simple orbit determination (OD) and uncertainty
-  ellipsoids. The model is described below.
-- **Data tab.** Download a fresh catalogue from Space-Track and switch between GPU and CPU
-  propagation. It also shows performance figures.
-- **Time bar.** Play/pause, speeds from 1× to 3600×, an editable UTC time, and the
-  *Now* / *Epoch* buttons. Space toggles play; Escape clears the selection.
-- **Map buttons.** Top right: the house returns to the global view and the telescope
-  flies to the sensor view.
+### Scenarios (bar at the top)
+
+- **Catalogue.** All objects, with the filters of the Objects tab.
+- **Utsteinen sensor.** The field of regard (FOR) of the zenith-pointing sensor and the
+  colouring simulation, with an optional simple orbit determination (OD) and uncertainty
+  ellipsoids. The model is described below. The time bar shows when the site is dark.
+- **Country overflights.** Belgium by default; any country can be picked. Highlights the
+  borders and a translucent column up to an altitude limit, and marks every object whose
+  ground point is inside the borders (plus an optional margin) and below that limit, with
+  its name and altitude. *Side view* looks at the column from the side, *Keep the camera on
+  the country* keeps it centred (rotate and zoom only), and the *altitude profile* panel is
+  a 2D side view across the country. Objects that cross while playing are logged; *Find
+  passes* lists every pass in a time range and shows them as rows in the time bar.
+- **Re-entries (EU SST).** Only the objects in EU SST's re-entry list are shown, coloured by
+  EU SST risk level and fading as their window passes. Each event has a card with the EU SST
+  fields (risk, COSPAR/NORAD, window, nominal epoch ± uncertainty, inclination, apogee,
+  perigee, direction, AOIs, FIRs, global regions, size, mass, product history, …) and a row
+  in the time bar with the window, the nominal epoch and the earlier predictions. For the
+  selected event the globe shows the re-entry probability along the ground track as a colour
+  gradient (EU SST corridor width), the window start and end, the nominal point, arrows for
+  the direction of flight, time ticks along the track, and EU SST's areas of interest with
+  their share of the probability and the time of the first overflight. The card lists the
+  overflown areas in time order. See *EU SST re-entry data*.
+
+### Shared
+
+- **Whole catalogue live.** About 33,000 objects are propagated each frame (5-digit and
+  Alpha-5 NORAD numbers). WebGPU is used if available, otherwise WebGL; the CPU path
+  (WebAssembly) runs in a pool of Web Workers.
+- **Objects, Display and Data tabs.** Search, filter and sort the catalogue; dot size,
+  colours, orbit tracks, base map, lighting and sky; Space-Track download and GPU/CPU choice.
+- **Orbits per scenario.** None, the selected object, the filtered objects, or the scenario's
+  own set: the objects the sensor observed, the objects over the country, or the re-entry
+  objects. The choice is remembered per scenario and is also in each scenario's tab.
+- **Earth occlusion.** Dots and labels behind the Earth are hidden.
+- **Warnings.** The status row warns when the element sets are more than 3 days old and, in
+  the Re-entries scenario, when the EU SST data is more than 6 h old (red after 24 h).
+- **Time bar.** Play forwards or backwards, step, speeds from 1× to 21,600×, an editable UTC
+  time, *Now* and *Epoch*. The time axis can be dragged to scrub, scrolled to zoom
+  (shift-scroll or right-drag to pan) and set to 1 h … 7 d or *Fit* the scenario. *In* and
+  *Out* marks set the range for looping and movies. Keys: space play/pause, J/K/L backwards,
+  pause, forwards, ←/→ step (shift ×10), I/O set In/Out, Escape clears the selection.
+- **Screenshots and movies.** The camera button saves a PNG. The film button makes either a
+  *time-lapse*, rendered frame by frame between two times (smooth at any speed, MP4/H.264
+  through WebCodecs, WebM where H.264 is unavailable), or a *live recording* of the screen
+  while you play. An optional caption adds a title, the UTC time, a legend and credits.
+- **Map buttons.** Top right: the house returns to the global view; the second button
+  flies to the scenario's view (sensor, country or selected re-entry).
 
 ## Sensor model (indicative, not operational)
 
@@ -59,6 +91,47 @@ Things to keep in mind:
 - **Old catalogue.** When the catalogue is more than 14 days old, the clock starts at the
   catalogue epoch and a banner says so. Download a fresh catalogue in the Data tab.
 
+## EU SST re-entry data
+
+The Re-entries scenario uses the EU SST Service Provision API (v2.4, re-entry events and
+products). Signing in uses EU SST's OAuth2 password grant: the application is identified by
+`EUSST_CLIENT_ID` (and `EUSST_CLIENT_SECRET`), the user by an EU SST account.
+
+- **Updating.** The *EU SST data* block at the top of the Re-entries tab shows the age of the
+  data and an *Update* button. Anyone signed in to the site can download with **their own**
+  EU SST account; the password is used once to sign in and is not stored. Updates from the
+  site always need a user's own account: a server account is never used for them. The download
+  (events updated in the last 150 days, with the window history of recent ones) is stored
+  once and served to everyone, as with the catalogue.
+- **Rate limit.** One update per `EUSST_MIN_UPDATE_MINUTES` (default 30) for the whole site,
+  whoever asks and with whichever account, so the EU SST service is not called too often.
+- **Scheduled refresh (optional).** With `EUSST_USERNAME`/`EUSST_PASSWORD` and `CRON_SECRET`
+  set on the server, Vercel Cron calls `/api/eusst-cron` (see `vercel.json`; daily at
+  05:15 UTC, the Hobby plan's limit; hourly is possible on Pro). The route checks the secret
+  and the rate limit. This is the only use of a server account; use a dedicated service
+  account for it, not a personal one. Without these variables nothing runs.
+- **PDF reports.** Each update also downloads the newest report PDF of the current events (at
+  most 4 per update) and stores it with the data. Opening a report serves the stored copy and
+  never calls EU SST; a report that is not stored yet comes with the next update. Reports no
+  longer referenced are deleted.
+- **Storage.** Vercel Blob, private (`eusst/private/…`, PDFs under `eusst-pdf/`); if the store
+  does not support private blobs, a public blob with a random name that is only served
+  through `/api/eusst-data` and `/api/eusst-report`. Locally: `data/eusst-reentry.json` and
+  `data/eusst-pdf/`, which are git-ignored. **EU SST data must never be
+  committed** (this repository is public).
+- **Terms.** Everyone with the site password sees the data. Check that your EU SST user terms
+  allow that, and share the site password accordingly.
+- **Method.** EU SST's prediction is the reference; there is no re-entry modelling here. The
+  Space-Track element set gives the shape of the ground track, shifted in time (piecewise, a
+  few minutes at most) so that it passes through EU SST's time-tagged track points (the entry
+  and exit points of every overflown region, FIR and AOI). The re-entry time is spread over
+  the window (normal distribution with the window as ±2σ around the nominal epoch, or uniform),
+  each moment is mapped onto the ground track, and the probability is spread across the
+  corridor width (Gaussian, the width as ±2σ) and shown per area. AOI shares are the
+  probability of the track points that fall inside the AOI. Without an element set (decayed
+  objects) the track is interpolated between EU SST's points. 30-day list entries (30DRL)
+  have no track points or AOIs.
+
 ## Password protection
 
 Set `SITE_PASSWORD` and the whole site sits behind one shared password. Visitors
@@ -75,6 +148,8 @@ holds the logic.
 - Without `SITE_PASSWORD` the site is open, which is handy for local development.
   **Set it on Vercel before deploying.**
 - Cesium's own library files under `/cesium` stay public; they hold nothing specific to this site.
+- `/api/eusst-cron` passes the password gate so that Vercel Cron can call it; the route itself
+  accepts only calls that carry `CRON_SECRET`.
 - On Vercel the catalogue is stored as a public Blob file. Only signed-in users are
   told its address, but anyone who has that address can download the file.
 
@@ -131,7 +206,12 @@ settings on Vercel.
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob, where downloads from the Data tab are stored (see *Where the live site gets its catalogue*). Vercel sets it when a Blob store is connected to the project |
 | `SITE_PASSWORD` | Turns on the site-wide password (see *Password protection*) |
 | `SITE_SESSION_SECRET` | Optional extra secret mixed into the session signature. Use a long random string |
-| `APP_UPDATE_TOKEN` | If set, `/api/update-tle` requires this value in the *Update token* field (`x-update-token` header) |
+| `APP_UPDATE_TOKEN` | If set, `/api/update-tle` and `/api/eusst-update` require this value in the *Update token* field (`x-update-token` header) |
+| `EUSST_CLIENT_ID` | EU SST API client id. Required for EU SST updates |
+| `EUSST_CLIENT_SECRET` | EU SST API client secret, if the client has one |
+| `EUSST_USERNAME`, `EUSST_PASSWORD` | Optional EU SST account on the server, used only by the scheduled refresh (with `CRON_SECRET`). Use a dedicated service account, not a personal one. Locally they can be left out |
+| `EUSST_MIN_UPDATE_MINUTES` | Minimum time between two EU SST updates, for the whole site (default 30) |
+| `CRON_SECRET` | Enables the scheduled EU SST refresh (`/api/eusst-cron`, schedule in `vercel.json`). Vercel sends it with each cron call; needs the site account |
 
 ## Project layout
 
@@ -141,9 +221,21 @@ pages/index.tsx           page shell (client-only App)
 pages/api/get-tle.ts      tells the client where the catalogue is (newest of Blob and public/)
 lib/catalogStore.ts       Blob naming and the newest-catalogue rule
 pages/api/update-tle.ts   Space-Track download (GP class, last 30 days, with metadata)
-Components/App.tsx        state, boot sequence, layout
-Components/panels/*       Objects, Display, Sensor and Data tabs
-lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop
+pages/api/eusst-*.ts      EU SST update with a user's account (download + store), stored data, PDF reports,
+                          scheduled refresh (eusst-cron.ts)
+vercel.json               Vercel Cron schedule for the EU SST refresh
+lib/eusstServer.ts        EU SST sign-in, download and storage (server only)
+lib/eusst.ts              EU SST data model and conversion from the API
+Components/App.tsx        state, boot sequence, scenarios, layout
+Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, ProfilePanel.tsx
+Components/panels/*       scenario tabs (Sensor, Country, Re-entries) and Objects, Display, Data
+lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
+                          scenario overlays, background scans, frame capture
+lib/scenarios/*           country and re-entry overlays (drawing, classification, camera)
+lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
+lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
+lib/geo/*                 country borders (point-in-country) and geodesy
+scripts/build_countries.py  builds public/geo/countries.json from Natural Earth
 lib/propagator.ts         GPU/CPU SGP4 front end (cpuPool.ts + sgp4.worker.ts for the CPU path)
 lib/sensor.ts             detection simulation (FOR, range, lighting, photometry, OD bookkeeping)
 lib/photometry.ts         diffuse-sphere magnitude and telescope limiting magnitude
@@ -162,9 +254,18 @@ Cesium's Gaussian-splat decoder (`@spz-loader/core`) is replaced by a stub
 (`lib/stubs/spz-loader.js`). The real package embeds its WebAssembly as a string, and
 Next's minifier turns that string into invalid JavaScript, which breaks the production bundle.
 
+## Country borders
+
+`public/geo/countries.json` holds the Natural Earth 1:10m admin-0 countries and map units
+(public domain), simplified and delta-encoded, with ISO codes and EU SST-style sub-areas
+(Azores PT-20, Madeira PT-30, Canary Islands ES-CN, French overseas regions, Svalbard, …).
+Rebuild it with `python3 scripts/build_countries.py <folder with the two GeoJSON files> public/geo/countries.json`.
+
 ## Resources
 
 - sgp4.gl: [github.com/Kayhan-Space/sgp4gl](https://github.com/Kayhan-Space/sgp4gl) · [npm](https://www.npmjs.com/package/sgp4.gl)
+- Natural Earth: [naturalearthdata.com](https://www.naturalearthdata.com/) (public domain)
+- Mediabunny (video encoding, MPL-2.0): [mediabunny.dev](https://mediabunny.dev/)
 - Barebones Cesium + Next.js example: [github.com/hyundotio/next-ts-pagerouter-cesium-example](https://github.com/hyundotio/next-ts-pagerouter-cesium-example)
 
 ## License

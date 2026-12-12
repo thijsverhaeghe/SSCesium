@@ -9,6 +9,7 @@ type Constants = InstanceType<typeof WasmConstants>;
 
 export type WorkerRequest =
   | { type: "init"; tles: [string, string, string][]; epochs: Float64Array }
+  | { type: "epoch"; index: number; epochMs: number }
   | { type: "prop"; id: number; ms: number };
 
 export type WorkerResponse = { type: "ready"; count: number } | { type: "result"; id: number; buf: Float32Array };
@@ -33,6 +34,11 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
     });
     epochs = msg.epochs;
     (self as unknown as Worker).postMessage({ type: "ready", count: consts.length } satisfies WorkerResponse);
+    return;
+  }
+  if (msg.type === "epoch") {
+    // Per-object time shift (see Propagator.setTimeOffset).
+    if (msg.index >= 0 && msg.index < epochs.length) epochs[msg.index] = msg.epochMs;
     return;
   }
   if (msg.type === "prop") {

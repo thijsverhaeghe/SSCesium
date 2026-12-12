@@ -13,6 +13,7 @@ export function ObjectCard({
   onFollow,
   onFlyTo,
   onClose,
+  showSensor = true,
 }: {
   object: SpaceObject;
   details: SelectedDetails | null;
@@ -21,6 +22,8 @@ export function ObjectCard({
   onFollow: (v: boolean) => void;
   onFlyTo: () => void;
   onClose: () => void;
+  /** The "Seen from Utsteinen" block (sensor scenario). */
+  showSensor?: boolean;
 }) {
   const o = object;
   const d = details;
@@ -71,6 +74,8 @@ export function ObjectCard({
               ["Sunlit", d.sunlit ? "yes" : "no (Earth shadow)"],
             ]}
           />
+          {showSensor && (
+            <>
           <h3>Seen from Utsteinen</h3>
           <KeyValue
             rows={[
@@ -106,6 +111,8 @@ export function ObjectCard({
                 : []),
             ]}
           />
+            </>
+          )}
         </>
       )}
       {!d && <p className="ui-muted small">No valid SGP4 state at this time (decayed or rejected element set).</p>}

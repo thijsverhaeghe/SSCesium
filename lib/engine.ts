@@ -27,9 +27,11 @@ import {
 } from "./colors";
 import { eigenSym3, positionCovarianceAfter } from "./od";
 import type { BackendPreference, Propagator } from "./propagator";
+import type { OverlayFrame, ScenarioId, ScenarioOverlay } from "./scenarios/types";
 import { SensorConfig, SensorSimulation } from "./sensor";
 
-export type OrbitMode = "none" | "selected" | "filtered" | "observed";
+/** "scenario": the scenario's own set (observed objects, objects over the country, re-entry objects). */
+export type OrbitMode = "none" | "selected" | "filtered" | "scenario";
 export type EllipsoidMode = "off" | "selected" | "recent";
 export type SkyMode = "realistic" | "default" | "off";
 export type BaseMap = "tiles" | "natural" | "ion";
@@ -75,6 +77,7 @@ export interface SelectedDetails {
 
 export interface EngineSnapshot {
   ready: boolean;
+  scenario: ScenarioId;
   backend: string;
   objects: number;
   shown: number;
@@ -83,6 +86,7 @@ export interface EngineSnapshot {
   simMs: number;
   multiplier: number;
   playing: boolean;
+  scanning: number | null; // progress 0..1 of a running scan, null when idle
   sensor: {
     active: boolean;
     running: boolean;
@@ -119,6 +123,16 @@ const C_SELECT = Cesium.Color.fromCssColorString("#7df9ff");
 const KEY_UNOBSERVED = pack(UNOBSERVED);
 const KEY_OBSERVED = pack(OBSERVED);
 const KEY_DETECTED = pack(DETECTED_NOW);
+
+interface ScanJob {
+  times: number[];
+  next: number;
+  evaluate: (t: number, pv: Float32Array) => void;
+  onProgress?: (fraction: number) => void;
+  resolve: () => void;
+  reject: (e: unknown) => void;
+  cancelled: boolean;
+}
 
 export interface EngineOptions {
   tilesUrl?: string;
@@ -213,6 +227,16 @@ export class SceneEngine {
   private forLines: Cesium.PolylineCollection;
   private forLabels: Cesium.LabelCollection;
   private ground: GroundSite | null = null;
+
+  // Scenario
+  private scenario: ScenarioId = "catalogue";
+  private overlay: ScenarioOverlay | null = null;
+  private scan: ScanJob | null = null;
+  private loopRange: [number, number] | null = null;
+  private appliedMs = NaN;
+  private positionsChangedForOverlay = false;
+  private postRenderWaiters: (() => void)[] = [];
+  private captureCallbacks: { draw: (canvas: HTMLCanvasElement) => void; resolve: () => void }[] = [];
 
   // Pumping & stats
   private pumping = false;
@@ -371,14 +395,56 @@ export class SceneEngine {
 
   private onPreRender = () => {
     if (!this.prop || this.destroyed) return;
-    if (this.positionsDirty) this.applyPositions();
+    this.applyLoop();
+    const pv = this.displayPV;
+    if (this.positionsDirty && pv) {
+      this.overlay?.beforeApply?.(this.overlayFrame(pv, true));
+      this.applyPositions();
+      this.positionsChangedForOverlay = true;
+    }
     this.applyColors();
     this.updateSelection();
     this.updateOrbits();
     this.updateEllipsoids();
+    if (pv && this.overlay?.update) {
+      this.overlay.update(this.overlayFrame(pv, this.positionsChangedForOverlay));
+      this.positionsChangedForOverlay = false;
+    }
   };
 
+  private overlayFrame(pv: Float32Array, positionsChanged: boolean): OverlayFrame {
+    const theta = gmst(this.displayMs);
+    return { pv, ms: this.displayMs, rotC: Math.cos(theta), rotS: Math.sin(theta), positionsChanged };
+  }
+
+  /** Repeat between the loop range's ends while playing. */
+  private applyLoop() {
+    const r = this.loopRange;
+    const clock = this.viewer.clock;
+    if (!r || !clock.shouldAnimate) return;
+    const t = this.simMs();
+    if (clock.multiplier > 0 && t > r[1]) this.setTime(r[0]);
+    else if (clock.multiplier < 0 && t < r[0]) this.setTime(r[1]);
+  }
+
   private onPostRender = () => {
+    if (this.captureCallbacks.length) {
+      // The WebGL drawing buffer is still valid inside postRender.
+      const callbacks = this.captureCallbacks;
+      this.captureCallbacks = [];
+      for (const c of callbacks) {
+        try {
+          c.draw(this.viewer.scene.canvas);
+        } finally {
+          c.resolve();
+        }
+      }
+    }
+    if (this.postRenderWaiters.length) {
+      const waiters = this.postRenderWaiters;
+      this.postRenderWaiters = [];
+      waiters.forEach((w) => w());
+    }
     // Release the propagation loop after the frame, as a separate task: GPU
     // work submitted from inside the render callback is read back frames later.
     if (this.frameWaiters.length) {
@@ -411,13 +477,24 @@ export class SceneEngine {
         this.pumping = true;
         try {
           const now = this.simMs();
-          // Sensor epochs due now, plus the display epoch, in one batch.
-          const epochs = this.sensorRunning && this.sensor ? this.dueSensorEpochs(now) : [];
+          // Sensor epochs due now, scan epochs and the display epoch, in one batch.
+          // Running backwards, the sensor does not sample (observations only accumulate forwards).
+          const backwards = this.viewer.clock.multiplier < 0 && this.viewer.clock.shouldAnimate;
+          if (backwards && this.sensorRunning) this.nextObsMs = now;
+          const epochs = this.sensorRunning && this.sensor && !backwards ? this.dueSensorEpochs(now) : [];
+          const scan = this.scan;
+          let scanTimes: number[] = [];
+          if (scan) {
+            const perEpoch = Math.max(1, this.propMs || 4);
+            const k = Math.max(1, Math.min(16, Math.floor(24 / perEpoch)));
+            scanTimes = scan.times.slice(scan.next, scan.next + k);
+          }
           const needDisplay = now !== this.displayMs || !this.displayPV;
-          if (epochs.length || needDisplay) {
-            const outs = await prop.propagateMany(needDisplay ? [...epochs, now] : epochs);
+          if (epochs.length || needDisplay || scanTimes.length) {
+            const outs = await prop.propagateMany([...epochs, ...scanTimes, ...(needDisplay ? [now] : [])]);
             if (!this.destroyed && prop === this.prop) {
               if (this.sensorRunning) this.evaluateSensorEpochs(epochs, outs);
+              if (scan && scanTimes.length) this.evaluateScan(scan, scanTimes, outs.slice(epochs.length));
               if (needDisplay) {
                 this.displayPV = outs[outs.length - 1];
                 this.displayMs = now;
@@ -435,6 +512,58 @@ export class SceneEngine {
       }
       await this.nextFrame();
     }
+  }
+
+  private evaluateScan(scan: ScanJob, times: number[], outs: Float32Array[]) {
+    if (scan.cancelled || this.scan !== scan) return;
+    try {
+      for (let k = 0; k < times.length; k++) scan.evaluate(times[k], outs[k]);
+    } catch (e) {
+      this.scan = null;
+      scan.reject(e);
+      return;
+    }
+    scan.next += times.length;
+    scan.onProgress?.(scan.next / scan.times.length);
+    if (scan.next >= scan.times.length) {
+      this.scan = null;
+      scan.resolve();
+    }
+  }
+
+  /**
+   * Propagates the whole catalogue to each of `times` in the background (a few
+   * epochs per frame) and calls `evaluate` with the states. One scan at a time.
+   */
+  runScan(times: number[], evaluate: (t: number, pv: Float32Array) => void, onProgress?: (f: number) => void) {
+    this.cancelScan();
+    let job: ScanJob;
+    const promise = new Promise<void>((resolve, reject) => {
+      job = { times, next: 0, evaluate, onProgress, resolve, reject, cancelled: false };
+      this.scan = job;
+      if (!times.length) {
+        this.scan = null;
+        resolve();
+      }
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (this.scan === job) {
+          job.cancelled = true;
+          this.scan = null;
+          job.reject(new Error("cancelled"));
+        }
+      },
+    };
+  }
+
+  cancelScan() {
+    const job = this.scan;
+    if (!job) return;
+    job.cancelled = true;
+    this.scan = null;
+    job.reject(new Error("cancelled"));
   }
 
   /** Sensor epochs (fixed cadence) that are due at `now`, at most a batch. */
@@ -486,13 +615,15 @@ export class SceneEngine {
 
     const p = new Cesium.Cartesian3();
     const list = this.pointList;
+    const vis = this.overlay?.visible?.bind(this.overlay);
+    const force = this.overlay?.forceShow?.bind(this.overlay);
     let shownCount = 0;
     for (let i = 0; i < this.n; i++) {
       const o = i * 6;
       const x = pv[o];
       const ok = x === x ? 1 : 0;
       this.valid[i] = ok;
-      const show = ok & this.filterMask[i];
+      const show = ok & (this.filterMask[i] | (force && force(i) ? 1 : 0)) & (vis && !vis(i) ? 0 : 1);
       if (show) {
         p.x = x * 1000;
         p.y = pv[o + 1] * 1000;
@@ -507,10 +638,17 @@ export class SceneEngine {
     }
     this.shownCount = shownCount;
     this.positionsDirty = false;
+    this.appliedMs = this.displayMs;
+  }
+
+  private get sensorShown() {
+    return this.sensorActive && this.scenario === "sensor";
   }
 
   private colorFor(i: number): number {
-    if (this.sensorActive && this.sensor) {
+    const o = this.overlay?.color?.(i);
+    if (o) return o;
+    if (this.sensorShown && this.sensor) {
       if (this.sensor.detectedNow[i]) return KEY_DETECTED;
       if (this.sensor.observed[i]) return this.sensor.odEnabled && this.sigmaKey[i] ? this.sigmaKey[i] : KEY_OBSERVED;
       return KEY_UNOBSERVED;
@@ -525,7 +663,12 @@ export class SceneEngine {
       pt.color = unpack(key, scratch) as Cesium.Color;
       this.colorKey[i] = key;
     }
-    const size = this.sensorActive && this.sensor?.detectedNow[i] ? this.display.dotSize + 2 : this.display.dotSize;
+    const base = this.display.dotSize;
+    const size = this.overlay?.size
+      ? this.overlay.size(i, base)
+      : this.sensorShown && this.sensor?.detectedNow[i]
+        ? base + 2
+        : base;
     if (size !== this.sizeKey[i]) {
       pt.pixelSize = size;
       this.sizeKey[i] = size;
@@ -544,7 +687,7 @@ export class SceneEngine {
     }
     // Uncertainty-driven shading, refreshed round-robin.
     const sensor = this.sensor;
-    if (this.sensorActive && sensor?.odEnabled && sensor.observedCount && this.displayPV) {
+    if (this.sensorShown && sensor?.odEnabled && sensor.observedCount && this.displayPV) {
       const end = Math.min(this.n, this.sigmaCursor + SIGMA_CHUNK);
       for (let i = this.sigmaCursor; i < end; i++) {
         if (!sensor.observed[i]) continue;
@@ -612,8 +755,10 @@ export class SceneEngine {
     const layers = this.viewer.imageryLayers;
     const kind = this.availableBaseMaps.includes(this.display.baseMap) ? this.display.baseMap : "natural";
     if (kind !== this.baseMapKind) {
-      layers.removeAll(true);
+      // Replace only the base layer: scenario overlays add layers above it.
+      const old = layers.length ? layers.get(0) : undefined;
       layers.add(this.makeBaseLayer(kind), 0);
+      if (old) layers.remove(old, true);
       this.baseMapKind = kind;
     }
     const layer = layers.length ? layers.get(0) : undefined;
@@ -666,7 +811,135 @@ export class SceneEngine {
     this.filterMask = mask;
     this.filtered = indices;
     this.positionsDirty = !!this.displayPV;
-    if (this.display.orbitMode === "filtered" || this.display.orbitMode === "observed") this.orbitsDirty = true;
+    if (this.display.orbitMode === "filtered" || this.display.orbitMode === "scenario") this.orbitsDirty = true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Scenarios
+
+  get currentScenario(): ScenarioId {
+    return this.scenario;
+  }
+
+  setScenario(id: ScenarioId) {
+    if (id === this.scenario) return;
+    if (this.scenario === "sensor") this.sensorRunning = false; // results are kept
+    this.scenario = id;
+    this.cancelScan();
+    this.unlockCamera();
+    this.setSensorOverlayVisible(id === "sensor");
+    this.allColorsDirty = true;
+    this.ellipsoidListTime = 0;
+    this.orbitsDirty = true;
+    this.positionsDirty = !!this.displayPV;
+  }
+
+  /** Installs the scenario overlay (the previous one is destroyed). */
+  setOverlay(overlay: ScenarioOverlay | null) {
+    if (this.destroyed) {
+      overlay?.destroy();
+      return;
+    }
+    if (this.overlay && this.overlay !== overlay) this.overlay.destroy();
+    this.overlay = overlay;
+    this.allColorsDirty = true;
+    this.positionsDirty = !!this.displayPV;
+  }
+
+  get currentOverlay(): ScenarioOverlay | null {
+    return this.overlay;
+  }
+
+  /** For overlays: re-evaluate colours (all, or some objects). */
+  markColorsDirty(indices?: number[]) {
+    if (!indices) this.allColorsDirty = true;
+    else for (const i of indices) this.dirtyColors.push(i);
+  }
+
+  /** For overlays: recompute the orbit tracks (their set of objects changed). */
+  markOrbitsDirty() {
+    this.orbitsDirty = true;
+  }
+
+  /** For overlays: re-apply visibility. */
+  refreshVisibility() {
+    this.positionsDirty = !!this.displayPV;
+  }
+
+  get catalogObjects(): SpaceObject[] {
+    return this.objects;
+  }
+
+  /** Index of the selected object (it carries the engine's own label). */
+  get selectedIndex(): number | null {
+    return this.selected;
+  }
+  get propagator(): Propagator | null {
+    return this.prop;
+  }
+
+  get basePacked(): Uint32Array {
+    return this.baseKey;
+  }
+
+  get filterMaskView(): Uint8Array {
+    return this.filterMask;
+  }
+
+  private setSensorOverlayVisible(show: boolean) {
+    for (const e of this.forEntities) e.show = show;
+    this.forLines.show = show;
+    this.forLabels.show = show;
+  }
+
+  /** Repeat playback between two times (null: no loop). */
+  setLoopRange(range: [number, number] | null) {
+    this.loopRange = range && range[1] > range[0] ? range : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Capture (screenshots and movies)
+
+  /**
+   * Calls `draw` with the WebGL canvas right after the next frame is rendered,
+   * while its drawing buffer is still valid (copy it with drawImage).
+   */
+  captureFrame(draw: (canvas: HTMLCanvasElement) => void): Promise<void> {
+    return new Promise((resolve) => {
+      this.captureCallbacks.push({ draw, resolve });
+      this.viewer.scene.requestRender();
+    });
+  }
+
+  private nextPostRender() {
+    return new Promise<void>((resolve) => this.postRenderWaiters.push(resolve));
+  }
+
+  /**
+   * Pauses the clock, moves to `ms` and resolves once a frame with the
+   * positions for `ms` has been rendered (and imagery has loaded, up to a limit).
+   */
+  async renderAt(ms: number, opts: { waitTilesMs?: number } = {}) {
+    const clock = this.viewer.clock;
+    clock.shouldAnimate = false;
+    this.setTime(ms);
+    // The clock stores Julian dates: compare with what it reads back, not `ms`.
+    const target = this.simMs();
+    const t0 = performance.now();
+    while (!this.destroyed && !(this.appliedMs === target && this.displayMs === target && !this.positionsDirty)) {
+      await this.nextPostRender();
+      if (performance.now() - t0 > 15000) break;
+    }
+    const waitTiles = opts.waitTilesMs ?? 0;
+    const t1 = performance.now();
+    while (!this.destroyed && waitTiles > 0 && !this.viewer.scene.globe.tilesLoaded && performance.now() - t1 < waitTiles) {
+      await this.nextPostRender();
+    }
+    await this.nextPostRender();
+  }
+
+  unlockCamera() {
+    this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
   }
 
   setSensorDisplay(next: Partial<SensorDisplaySettings>) {
@@ -747,10 +1020,15 @@ export class SceneEngine {
     this.sigmaKey.fill(0);
     this.allColorsDirty = true;
     this.ellipsoidListTime = 0;
-    if (this.display.orbitMode === "observed") this.orbitsDirty = true;
+    if (this.display.orbitMode === "scenario") this.orbitsDirty = true;
   }
 
   private rebuildSensorOverlay() {
+    this.buildSensorOverlay();
+    this.setSensorOverlayVisible(this.scenario === "sensor");
+  }
+
+  private buildSensorOverlay() {
     for (const e of this.forEntities) this.viewer.entities.remove(e);
     this.forEntities = [];
     this.forLines.removeAll();
@@ -768,7 +1046,6 @@ export class SceneEngine {
           color: Cesium.Color.fromCssColorString("#ffd166"),
           outlineColor: Cesium.Color.BLACK,
           outlineWidth: 2,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
         },
         label: {
           text: `${site.abbreviation} · ${site.name} (${site.stationNumber})`,
@@ -777,7 +1054,6 @@ export class SceneEngine {
           showBackground: true,
           backgroundColor: Cesium.Color.fromCssColorString("rgba(10,16,28,0.8)"),
           pixelOffset: new Cesium.Cartesian2(0, -18),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
         },
       })
     );
@@ -891,6 +1167,7 @@ export class SceneEngine {
 
   setFollow(follow: boolean) {
     this.follow = follow && this.selected !== null;
+    if (this.follow) this.unlockCamera();
     this.viewer.trackedEntity = this.follow ? this.followEntity : undefined;
   }
 
@@ -934,9 +1211,10 @@ export class SceneEngine {
         return this.selected === null ? [] : [this.selected];
       case "filtered":
         return this.filtered.length <= MAX_ORBITS ? this.filtered : [];
-      case "observed": {
+      case "scenario": {
+        if (this.overlay?.orbitCandidates) return this.overlay.orbitCandidates().slice(0, MAX_ORBITS);
         const s = this.sensor;
-        if (!s) return [];
+        if (!s || this.scenario !== "sensor") return [];
         const ids = this.filtered.filter((i) => s.observed[i]);
         ids.sort((a, b) => s.lastSeenMs[b] - s.lastSeenMs[a]);
         return ids.slice(0, MAX_ORBITS);
@@ -950,7 +1228,8 @@ export class SceneEngine {
     const prop = this.prop;
     if (!prop || !this.displayPV) return;
     const stale = Math.abs(this.displayMs - this.orbitTimeMs) > 3 * 3600e3;
-    const observedTick = this.display.orbitMode === "observed" && this.sensorRunning && performance.now() - this.orbitTimeWall > 3000;
+    const observedTick =
+      this.display.orbitMode === "scenario" && this.scenario === "sensor" && this.sensorRunning && performance.now() - this.orbitTimeWall > 3000;
     if (!this.orbitsDirty && !stale && !observedTick) return;
     const ids = this.orbitCandidates();
     const same = ids.length === this.orbitIds.length && ids.every((v, k) => v === this.orbitIds[k]);
@@ -960,7 +1239,9 @@ export class SceneEngine {
     this.orbitTimeMs = this.displayMs;
     this.orbitIds = ids.slice();
     this.orbits.removeAll();
-    const materials = new Map<number, Cesium.Material>();
+    // One material per polyline: a Polyline destroys its material when it is removed,
+    // so a shared material would be destroyed twice and stop the renderer.
+    const colors = new Map<number, Cesium.Color>();
     for (const i of ids) {
       const o = this.objects[i];
       const path = prop.orbitPath(i, this.displayMs, o.periodMin, ORBIT_SAMPLES);
@@ -972,19 +1253,18 @@ export class SceneEngine {
       if (positions.length < 2) continue;
       const isSel = i === this.selected;
       const key = isSel ? -1 : this.colorKey[i] || this.baseKey[i];
-      let mat = materials.get(key);
-      if (!mat) {
-        const c = isSel ? C_SELECT.withAlpha(0.9) : (unpack(key, new Cesium.Color()) as Cesium.Color).withAlpha(0.4);
-        mat = Cesium.Material.fromType("Color", { color: c });
-        materials.set(key, mat);
+      let c = colors.get(key);
+      if (!c) {
+        c = isSel ? C_SELECT.withAlpha(0.9) : (unpack(key, new Cesium.Color()) as Cesium.Color).withAlpha(0.4);
+        colors.set(key, c);
       }
-      this.orbits.add({ positions, width: isSel ? 2 : 1, material: mat });
+      this.orbits.add({ positions, width: isSel ? 2 : 1, material: Cesium.Material.fromType("Color", { color: c }) });
     }
   }
   private ellipsoidCandidates(): number[] {
     const s = this.sensor;
     const mode = this.sensorDisplay.ellipsoidMode;
-    if (!s || !s.odEnabled || !s.covTimeMs || mode === "off" || !this.sensorActive) return [];
+    if (!s || !s.odEnabled || !s.covTimeMs || mode === "off" || !this.sensorShown) return [];
     const has = (i: number) => s.covTimeMs![i] === s.covTimeMs![i];
     if (mode === "selected") return this.selected !== null && has(this.selected) ? [this.selected] : [];
     const ids: number[] = [];
@@ -1095,12 +1375,14 @@ export class SceneEngine {
 
   flyHome(duration = 1.5) {
     this.setFollow(false);
+    this.unlockCamera();
     this.viewer.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(15, -25, 3.2e7), duration });
   }
 
   flyToSensor() {
     if (!this.sensor) return;
     this.setFollow(false);
+    this.unlockCamera();
     const site = this.sensor.config.site;
     const center = Cesium.Cartesian3.fromDegrees(site.lonDeg, site.latDeg, 0);
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 1), {
@@ -1112,6 +1394,7 @@ export class SceneEngine {
   flyToSelected() {
     const p = this.selectedFixedPosition();
     if (!p) return;
+    this.unlockCamera();
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(p, 1), {
       offset: new Cesium.HeadingPitchRange(0, -35 * DEG, 4e6),
       duration: 1.5,
@@ -1121,7 +1404,7 @@ export class SceneEngine {
   private pickIndex(pos: Cesium.Cartesian2): number | null {
     const picked = this.viewer.scene.pick(pos, 7, 7);
     if (picked && picked.collection === this.points && typeof picked.id === "number") return picked.id;
-    return null;
+    return picked ? (this.overlay?.pick?.(picked) ?? null) : null;
   }
 
   async setBackend(pref: BackendPreference) {
@@ -1173,6 +1456,7 @@ export class SceneEngine {
     const total = this.sampledMs + this.skippedMs;
     return {
       ready: this.ready,
+      scenario: this.scenario,
       backend: this.backendLabel(),
       objects: this.n,
       shown: this.shownCount,
@@ -1181,6 +1465,7 @@ export class SceneEngine {
       simMs,
       multiplier: this.viewer.clock.multiplier,
       playing: this.viewer.clock.shouldAnimate,
+      scanning: this.scan ? this.scan.next / Math.max(1, this.scan.times.length) : null,
       sensor: {
         active: this.sensorActive,
         running: this.sensorRunning,
@@ -1231,7 +1516,12 @@ export class SceneEngine {
 
   destroy() {
     this.destroyed = true;
+    this.cancelScan();
+    this.overlay?.destroy();
+    this.overlay = null;
     this.frameWaiters.forEach((w) => w());
+    this.postRenderWaiters.forEach((w) => w());
+    this.captureCallbacks.forEach((c) => c.resolve());
     this.handler.destroy();
     this.viewer.scene.preRender.removeEventListener(this.onPreRender);
     this.viewer.scene.postRender.removeEventListener(this.onPostRender);

@@ -16,7 +16,8 @@ import {
 // no app code, no API and no catalogue files.
 
 /** Needed by the login page itself. */
-const OPEN_PATHS = new Set(["/ssc-logo.png"]);
+// /api/eusst-cron is called by Vercel Cron and checks CRON_SECRET itself.
+const OPEN_PATHS = new Set(["/ssc-logo.png", "/api/eusst-cron"]);
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
 

@@ -39,3 +39,5 @@ next-env.d.ts
 /public/cesium
 
 .env
+# EU SST data downloaded locally (must never be committed)
+/data/

@@ -56,6 +56,16 @@ export class CpuPool {
     }
   }
 
+  /** Updates the epoch used for one object (global index). */
+  setEpoch(index: number, epochMs: number) {
+    for (const s of this.slots) {
+      if (index >= s.start && index < s.end) {
+        s.worker.postMessage({ type: "epoch", index: index - s.start, epochMs } satisfies WorkerRequest);
+        return;
+      }
+    }
+  }
+
   propagate(ms: number, count: number): Promise<Float32Array> {
     const id = this.nextId++;
     const out = new Float32Array(count * 6);

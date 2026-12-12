@@ -1,7 +1,15 @@
 import React from "react";
 import type { BaseMap, DisplaySettings, OrbitMode, SkyMode } from "@/lib/engine";
+import type { ScenarioId } from "@/lib/scenarios/types";
+import { OrbitControl } from "./OrbitControl";
 import type { ColorMode } from "@/lib/colors";
 import { Button, Field, Section, Segmented, Slider, Toggle } from "../ui/controls";
+
+const COLOR_NOTE: Partial<Record<ScenarioId, string>> = {
+  sensor: "While the coverage simulation runs, dots are coloured by observation status instead.",
+  country: "Objects over the country are orange; the others keep these colours (or are dimmed, see the Country tab).",
+  reentry: "Re-entry objects are coloured by EU SST risk level; the rest of the catalogue (if shown) keeps these colours, dimmed.",
+};
 
 const BASEMAP_LABEL: Record<BaseMap, string> = { tiles: "Street map", natural: "Natural Earth", ion: "Satellite" };
 
@@ -10,13 +18,20 @@ export function DisplayPanel({
   baseMaps,
   onDisplay,
   onHome,
-  onSensorView,
+  view,
+  scenario,
+  orbitMode,
+  onOrbitMode,
 }: {
+  scenario: ScenarioId;
+  orbitMode: OrbitMode;
+  onOrbitMode: (v: OrbitMode) => void;
   display: DisplaySettings;
   baseMaps: BaseMap[];
   onDisplay: (d: Partial<DisplaySettings>) => void;
   onHome: () => void;
-  onSensorView: () => void;
+  /** Camera shortcut of the scenario (sensor, country, re-entry). */
+  view: { label: string; onClick: () => void } | null;
 }) {
   return (
     <>
@@ -42,23 +57,14 @@ export function DisplayPanel({
             ]}
           />
         </Field>
-        <p className="ui-muted small">While the sensor simulation is active, dots are coloured by observation status instead.</p>
+        {COLOR_NOTE[scenario] && <p className="ui-muted small">{COLOR_NOTE[scenario]}</p>}
       </Section>
 
       <Section title="Orbits">
-        <Segmented<OrbitMode>
-          value={display.orbitMode}
-          onChange={(orbitMode) => onDisplay({ orbitMode })}
-          options={[
-            { value: "none", label: "None" },
-            { value: "selected", label: "Selected" },
-            { value: "filtered", label: "Filtered", title: "All filtered objects (up to 300)" },
-            { value: "observed", label: "Observed", title: "Most recently observed objects (up to 300)" },
-          ]}
-        />
+        <OrbitControl scenario={scenario} value={orbitMode} onChange={onOrbitMode} />
         <p className="ui-muted small">
-          One revolution around the current time, drawn in the inertial (TEME) frame. &ldquo;Filtered&rdquo; draws orbits
-          only when the filter leaves 300 objects or fewer.
+          One revolution around the current time, drawn in the inertial (TEME) frame. Each scenario keeps its own choice.
+          &ldquo;Filtered&rdquo; draws orbits only when the filter leaves 300 objects or fewer.
         </p>
       </Section>
 
@@ -93,7 +99,7 @@ export function DisplayPanel({
         </Field>
         <div className="ui-row">
           <Button onClick={onHome}>Global view</Button>
-          <Button onClick={onSensorView}>View sensor</Button>
+          {view && <Button onClick={view.onClick}>{view.label}</Button>}
         </div>
       </Section>
     </>

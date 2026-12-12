@@ -1,0 +1,48 @@
+// Scenarios: what the user is working on. Display settings (dot size, colour
+// mode, base map, …), filters and the catalogue are shared by all scenarios;
+// each scenario adds its own overlay and settings on top.
+
+export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry";
+
+export const SCENARIOS: { id: ScenarioId; label: string; short: string; description: string }[] = [
+  { id: "catalogue", label: "Catalogue", short: "Catalogue", description: "All objects, with filters" },
+  { id: "sensor", label: "Utsteinen sensor", short: "Sensor", description: "Optical sensor at Utsteinen, Antarctica" },
+  { id: "country", label: "Country overflights", short: "Country", description: "Objects flying over a country" },
+  { id: "reentry", label: "Re-entries (EU SST)", short: "Re-entries", description: "EU SST re-entry predictions" },
+];
+
+/** What the engine hands an overlay every frame. */
+export interface OverlayFrame {
+  /** Display-epoch states: [x, y, z, vx, vy, vz] per object, TEME, km and km/s (NaN = invalid). */
+  pv: Float32Array;
+  ms: number;
+  /** TEME -> Earth-fixed rotation: x_f = c·x + s·y, y_f = −s·x + c·y. */
+  rotC: number;
+  rotS: number;
+  /** True when pv changed since the previous call. */
+  positionsChanged: boolean;
+}
+
+/**
+ * A scenario overlay draws its own primitives and may override how catalogue
+ * objects are shown. All hooks are optional except destroy().
+ */
+export interface ScenarioOverlay {
+  /** Called with new positions, before they are applied to the points. */
+  beforeApply?(frame: OverlayFrame): void;
+  /** Extra visibility on top of the filters. */
+  visible?(i: number): boolean;
+  /** Shown even when the filters exclude it (visible() still applies). */
+  forceShow?(i: number): boolean;
+  /** Packed RGBA colour override (see colors.pack); 0 keeps the default colour. */
+  color?(i: number): number;
+  /** Dot size override. */
+  size?(i: number, base: number): number;
+  /** Objects whose orbits are drawn in the "scenario" orbit mode. */
+  orbitCandidates?(): number[];
+  /** Every frame, after the points were updated. */
+  update?(frame: OverlayFrame): void;
+  /** Maps a Cesium pick result from the overlay's own primitives to a catalogue index. */
+  pick?(picked: unknown): number | null;
+  destroy(): void;
+}

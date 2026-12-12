@@ -14,6 +14,8 @@ import {
   sigmaColor,
 } from "@/lib/colors";
 import { fmtSigma } from "@/lib/format";
+import type { LegendEntry } from "@/lib/recorder";
+import type { ScenarioId } from "@/lib/scenarios/types";
 
 export function SigmaRamp() {
   const stops = Array.from({ length: 9 }, (_, k) => {
@@ -39,19 +41,48 @@ const Item = ({ color, label }: { color: string; label: string }) => (
   </span>
 );
 
+/** Colour key of the catalogue colouring (also used for the movie caption). */
+export function legendEntries(mode: ColorMode, topCountries: string[]): LegendEntry[] {
+  if (mode === "type") {
+    return [
+      { color: TYPE_COLORS.PAYLOAD, label: "Payload" },
+      { color: TYPE_COLORS["ROCKET BODY"], label: "Rocket body" },
+      { color: TYPE_COLORS.DEBRIS, label: "Debris" },
+      { color: TYPE_COLORS.UNKNOWN, label: "Unknown" },
+    ];
+  }
+  if (mode === "regime") return Object.entries(REGIME_COLORS).map(([k, c]) => ({ color: c, label: k }));
+  if (mode === "country") {
+    return [
+      ...topCountries.map((c, k) => ({ color: COUNTRY_PALETTE[k], label: c || "Unknown" })),
+      { color: OTHER_COUNTRY, label: "Other" },
+    ];
+  }
+  return [];
+}
+
 export function Legend({
+  scenario,
   mode,
   topCountries,
   sensorActive,
   odEnabled,
+  extra,
+  wide,
+  className = "",
 }: {
+  scenario: ScenarioId;
   mode: ColorMode;
   topCountries: string[];
   sensorActive: boolean;
   odEnabled: boolean;
+  /** Scenario entries shown instead of the catalogue colouring. */
+  extra?: LegendEntry[] | null;
+  wide?: React.ReactNode;
+  className?: string;
 }) {
   let content: React.ReactNode = null;
-  if (sensorActive) {
+  if (scenario === "sensor" && sensorActive) {
     content = (
       <>
         <Item color={rgbaToCss(UNOBSERVED)} label="Not yet observed" />
@@ -59,33 +90,18 @@ export function Legend({
         {odEnabled ? <SigmaRamp /> : <Item color={rgbaToCss(OBSERVED)} label="Observed" />}
       </>
     );
-  } else if (mode === "type") {
-    content = (
-      <>
-        <Item color={TYPE_COLORS.PAYLOAD} label="Payload" />
-        <Item color={TYPE_COLORS["ROCKET BODY"]} label="Rocket body" />
-        <Item color={TYPE_COLORS.DEBRIS} label="Debris" />
-        <Item color={TYPE_COLORS.UNKNOWN} label="Unknown" />
-      </>
-    );
-  } else if (mode === "regime") {
-    content = (
-      <>
-        {Object.entries(REGIME_COLORS).map(([k, c]) => (
-          <Item key={k} color={c} label={k} />
-        ))}
-      </>
-    );
-  } else if (mode === "country") {
-    content = (
-      <>
-        {topCountries.map((c, k) => (
-          <Item key={c || k} color={COUNTRY_PALETTE[k]} label={c || "Unknown"} />
-        ))}
-        <Item color={OTHER_COUNTRY} label="Other" />
-      </>
-    );
+  } else if (extra && extra.length) {
+    content = extra.map((e) => <Item key={e.label} color={e.color} label={e.label} />);
+  } else {
+    const entries = legendEntries(mode, topCountries);
+    if (entries.length) content = entries.map((e, k) => <Item key={`${e.label}-${k}`} color={e.color} label={e.label} />);
   }
-  if (!content) return null;
-  return <div className={`legend glass${sensorActive && odEnabled ? " legend--wide" : ""}`}>{content}</div>;
+  if (!content && !wide) return null;
+  const isWide = !!wide || (scenario === "sensor" && sensorActive && odEnabled);
+  return (
+    <div className={`legend glass${isWide ? " legend--wide" : ""} ${className}`}>
+      {content}
+      {wide}
+    </div>
+  );
 }

@@ -57,7 +57,10 @@ export class Propagator {
   lastUsed: BackendKind = "CPU";
   lastDurationMs = 0;
   private readonly constants: Constants[];
+  /** Epochs used for propagation: the TLE epochs minus any per-object time offset. */
   private readonly epochMs: Float64Array;
+  private readonly baseEpochMs: Float64Array;
+  private readonly offsets = new Map<number, number>();
   private readonly minutes: Float64Array;
   private readonly epochMin: number;
   private readonly epochMax: number;
@@ -70,6 +73,7 @@ export class Propagator {
   private constructor(constants: Constants[], epochMs: Float64Array) {
     this.constants = constants;
     this.epochMs = epochMs;
+    this.baseEpochMs = Float64Array.from(epochMs);
     this.count = constants.length;
     this.minutes = new Float64Array(this.count);
     this.epochMin = epochMs.reduce((a, b) => Math.min(a, b), Infinity);
@@ -107,8 +111,12 @@ export class Propagator {
       const pool = new CpuPool(tles, p.epochMs, threads);
       pool.ready.then(
         () => {
-          if (p.disposed) pool.dispose();
-          else p.pool = pool;
+          if (p.disposed) {
+            pool.dispose();
+            return;
+          }
+          for (const [i] of p.offsets) pool.setEpoch(i, p.epochMs[i]);
+          p.pool = pool;
         },
         (e) => {
           console.warn("CPU worker pool unavailable; using the main thread", e);
@@ -228,6 +236,35 @@ export class Propagator {
     } catch {
       out[o] = NaN;
     }
+  }
+
+  /**
+   * Shifts one object along its orbit: it is propagated to t + offsetMs
+   * instead of t. Used to align a TLE with an external prediction (EU SST
+   * re-entry tracks). Pass 0 to clear.
+   */
+  setTimeOffset(i: number, offsetMs: number) {
+    if (i < 0 || i >= this.count) return;
+    if (offsetMs) this.offsets.set(i, offsetMs);
+    else this.offsets.delete(i);
+    const epoch = this.baseEpochMs[i] - offsetMs;
+    if (this.epochMs[i] === epoch) return;
+    this.epochMs[i] = epoch;
+    this.pool?.setEpoch(i, epoch);
+  }
+
+  timeOffset(i: number): number {
+    return this.offsets.get(i) ?? 0;
+  }
+
+  clearTimeOffsets() {
+    for (const i of Array.from(this.offsets.keys())) this.setTimeOffset(i, 0);
+  }
+
+  /** TEME state of one object at `ms` + `shiftMs`, ignoring setTimeOffset (CPU, f64). */
+  stateAtShifted(i: number, ms: number, shiftMs: number, out = new Float64Array(6)): Float64Array {
+    this.cpuState(i, (ms + shiftMs - this.baseEpochMs[i]) / MS_PER_MIN, out, 0);
+    return out;
   }
 
   /** Worker threads used for CPU propagation (0 = main thread only). */
