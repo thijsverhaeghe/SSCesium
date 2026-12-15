@@ -4,7 +4,7 @@ import React from "react";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { DEG, sunElevationAt } from "@/lib/astro";
 import { Catalog, countCountries, subsetCatalog } from "@/lib/catalog";
-import { baseColor } from "@/lib/colors";
+import { baseColor, unpack } from "@/lib/colors";
 import {
   DisplaySettings,
   EngineSnapshot,
@@ -13,7 +13,7 @@ import {
   SensorDisplaySettings,
   ViewMode,
 } from "@/lib/engine";
-import { RISK_COLORS, ReentryEvent, RiskTone, riskLabel, riskTone } from "@/lib/eusst";
+import { ConjunctionEvent, ConjunctionObject, RISK_COLORS, ReentryEvent, RiskTone, riskLabel, riskTone } from "@/lib/eusst";
 import { EMPTY_FILTERS, Filters, applyFilters } from "@/lib/filters";
 import { fmtDate, fmtDuration, fmtInt, fmtUtc } from "@/lib/format";
 import { CountryUnit, findUnit, loadCountries } from "@/lib/geo/countries";
@@ -35,17 +35,31 @@ import {
   ReentryOverlay,
   ReentrySettings,
 } from "@/lib/scenarios/reentryOverlay";
+import {
+  ConjunctionOverlay,
+  ConjunctionSettings,
+  ConjunctionSetup,
+  DEFAULT_CONJUNCTION_SETTINGS,
+  PRIMARY_HEX,
+  RicView,
+  secondaryHex,
+} from "@/lib/scenarios/conjunctionOverlay";
+import { DEFAULT_GEO_SETTINGS, DRIFT_HEX, GeoOverlay, GeoSettings, INTEREST_HEX, Waterfall } from "@/lib/scenarios/geoOverlay";
 import { SCENARIOS, ScenarioId } from "@/lib/scenarios/types";
 import { DEFAULT_SENSOR, SensorConfig } from "@/lib/sensor";
 import { Legend, legendEntries } from "./Legend";
 import { MapTools } from "./MapTools";
 import { ObjectCard } from "./ObjectCard";
 import { ProfilePanel } from "./ProfilePanel";
+import { RicPlot, fmtKm, overallClosest } from "./RicPlot";
+import { WaterfallPlot, fmtLon } from "./WaterfallPlot";
 import { RecordDialog } from "./RecordDialog";
 import { CaptureGuide } from "./CaptureGuide";
 import { ScenarioBar } from "./ScenarioBar";
 import { SPEEDS, TimeBar, TimeTrack } from "./TimeBar";
+import { CaState, ConjListMode, ConjunctionPanel, MatchedConjunction, keepConjunction } from "./panels/ConjunctionPanel";
 import { CountryPanel } from "./panels/CountryPanel";
+import { DEFAULT_GEO_WINDOW, GeoPanel, GeoWindowSpec } from "./panels/GeoPanel";
 import { DataPanel } from "./panels/DataPanel";
 import { DisplayPanel } from "./panels/DisplayPanel";
 import { ObjectsPanel } from "./panels/ObjectsPanel";
@@ -76,6 +90,8 @@ const EMPTY_EUSST: EusstState = {
 
 const CATALOG_OLD_MS = 3 * 86400e3; // warn when the element sets are older than this
 const VIEW_KEY = "ssc-view-mode";
+/** "My objects" (Objects tab): NORAD ids, remembered in this browser. */
+const MY_OBJECTS_KEY = "ssc-my-objects";
 
 export default function App() {
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -94,6 +110,23 @@ export default function App() {
   const [hover, setHover] = React.useState<{ i: number; x: number; y: number } | null>(null);
   const [banner, setBanner] = React.useState<string | null>(null);
   const [filters, setFilters] = React.useState<Filters>(EMPTY_FILTERS);
+  const [myNorads, setMyNorads] = React.useState<number[]>(() => {
+    try {
+      const v: unknown = JSON.parse(localStorage.getItem(MY_OBJECTS_KEY) ?? "[]");
+      return Array.isArray(v) ? v.filter((x): x is number => Number.isInteger(x)) : [];
+    } catch {
+      return [];
+    }
+  });
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(MY_OBJECTS_KEY, JSON.stringify(myNorads));
+    } catch {
+      /* private mode: not remembered */
+    }
+  }, [myNorads]);
+  const mySet = React.useMemo(() => new Set(myNorads), [myNorads]);
+  const [myLabels, setMyLabels] = React.useState(true);
   const [display, setDisplay] = React.useState<DisplaySettings>({
     dotSize: 2,
     colorMode: "uniform",
@@ -143,6 +176,8 @@ export default function App() {
     sensor: "selected",
     country: "selected",
     reentry: "selected",
+    conjunction: "scenario",
+    geo: "selected",
   });
   const orbitMode = orbitModes[scenario];
   const setOrbitMode = React.useCallback((m: OrbitMode) => setOrbitModes((prev) => ({ ...prev, [scenario]: m })), [scenario]);
@@ -174,6 +209,32 @@ export default function App() {
   const [reentryOv, setReentryOv] = React.useState<ReentryOverlay | null>(null);
   const [, setCorridorTick] = React.useState(0);
   const autoSelected = React.useRef(false);
+
+  // Conjunction scenario
+  const [conjSetup, setConjSetup] = React.useState<ConjunctionSetup>({ primary: null, secondaries: [], window: [0, 0] });
+  const [conjSettings, setConjSettings] = React.useState<ConjunctionSettings>(DEFAULT_CONJUNCTION_SETTINGS);
+  const [conjOv, setConjOv] = React.useState<ConjunctionOverlay | null>(null);
+  const [conjRev, setConjRev] = React.useState(0);
+  const [showRic, setShowRic] = React.useState(true);
+  const [camLocked, setCamLocked] = React.useState(false);
+  const [conjList, setConjList] = React.useState<ConjListMode>("upcoming");
+  const [ca, setCa] = React.useState<CaState>({ loading: false, error: null, events: null, generated: null });
+  const [activeConj, setActiveConj] = React.useState<string | null>(null);
+  const [sourceEvent, setSourceEvent] = React.useState<ConjunctionEvent | null>(null);
+  const focusAfterAnalysis = React.useRef(false);
+
+  // GEO scenario
+  const [geoOv, setGeoOv] = React.useState<GeoOverlay | null>(null);
+  const [geoSettings, setGeoSettings] = React.useState<GeoSettings>(DEFAULT_GEO_SETTINGS);
+  const [geoInterest, setGeoInterest] = React.useState<number[]>([]);
+  const [geoSpec, setGeoSpec] = React.useState<GeoWindowSpec>(DEFAULT_GEO_WINDOW);
+  const [geoWf, setGeoWf] = React.useState<Waterfall | null>(null);
+  const [geoFor, setGeoFor] = React.useState<[number, number] | null>(null);
+  const [geoProgress, setGeoProgress] = React.useState<number | null>(null);
+  const [geoError, setGeoError] = React.useState<string | null>(null);
+  const [geoLon, setGeoLon] = React.useState<[number, number]>([-180, 180]);
+  const [showWaterfall, setShowWaterfall] = React.useState(true);
+  const savedRegimes = React.useRef<Filters["regimes"] | null>(null);
 
   // ---- Boot: viewer, catalogue, propagator --------------------------------
   React.useEffect(() => {
@@ -227,6 +288,7 @@ export default function App() {
   }, []);
 
   const engine = engineRef.current;
+  const simNow = React.useCallback(() => engineRef.current?.simMs() ?? Date.now(), []);
   const objects = React.useMemo(() => catalog?.objects ?? [], [catalog]);
   const countries = React.useMemo(() => (catalog ? countCountries(catalog.objects) : []), [catalog]);
   const topCountries = React.useMemo(() => countries.slice(0, 10).map((c) => c.code), [countries]);
@@ -249,10 +311,10 @@ export default function App() {
 
   const observedCount = snap?.sensor.observed ?? 0;
   const filterResult = React.useMemo(
-    () => (catalog ? applyFilters(catalog.objects, filters, engine?.sensor?.observed) : null),
+    () => (catalog ? applyFilters(catalog.objects, filters, engine?.sensor?.observed, mySet) : null),
     // observedCount: re-run the "observed only" filter as new objects are seen
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [catalog, filters, engine, filters.observedOnly ? observedCount : 0]
+    [catalog, filters, engine, filters.observedOnly ? observedCount : 0, filters.mineOnly ? mySet : null]
   );
   React.useEffect(() => {
     if (engine && filterResult) engine.setFilter(filterResult.mask, filterResult.indices);
@@ -273,6 +335,20 @@ export default function App() {
   // ---- Scenario --------------------------------------------------------------
   const changeScenario = (id: ScenarioId) => {
     if (id === scenario) return;
+    // The GEO tab filters the catalogue to the GEO regime while it is open.
+    if (scenario === "geo" && savedRegimes.current) {
+      const back = savedRegimes.current;
+      savedRegimes.current = null;
+      setFilters((f) => ({ ...f, regimes: back }));
+    }
+    if (id === "geo") {
+      savedRegimes.current = filters.regimes;
+      setFilters((f) => ({ ...f, regimes: ["GEO"] }));
+    }
+    if (id === "conjunction" && conjSetup.window[1] <= conjSetup.window[0]) {
+      const t = engine?.simMs() ?? Date.now();
+      setConjSetup((c) => ({ ...c, window: [t - 1800e3, t + 23.5 * 3600e3] }));
+    }
     setScenario(id);
     setTab(id === "catalogue" ? "objects" : "scenario");
     setPanelOpen(true);
@@ -360,6 +436,15 @@ export default function App() {
     }
     return { norad, cospar };
   }, [objects]);
+  // "My objects" in this catalogue (indices); the others stay in the list.
+  const myObjects = React.useMemo(() => myNorads.map((n) => lookups.norad.get(n)).filter((i): i is number => i !== undefined), [myNorads, lookups]);
+  const myMissing = myNorads.length - myObjects.length;
+  const setMyObjects = React.useCallback(
+    (indices: number[]) =>
+      setMyNorads((prev) => [...prev.filter((n) => !lookups.norad.has(n)), ...indices.map((i) => objects[i].norad)]),
+    [lookups, objects]
+  );
+  React.useEffect(() => engine?.setTagged(myLabels ? myObjects : []), [engine, myObjects, myLabels, catalog]);
   const allMatched = React.useMemo<MatchedEvent[]>(
     () =>
       (eusst.dataset?.events ?? []).map((ev) => ({
@@ -437,6 +522,176 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, scenario]);
 
+  // ---- Conjunction overlay ----------------------------------------------------
+  const conjSettingsRef = React.useRef(conjSettings);
+  conjSettingsRef.current = conjSettings;
+  React.useEffect(() => {
+    if (!engine || !catalog || scenario !== "conjunction") return;
+    const ov = new ConjunctionOverlay(engine, conjSettingsRef.current, setCamLocked);
+    engine.setOverlay(ov);
+    setConjOv(ov);
+    return () => {
+      if (engine.currentOverlay === ov) engine.setOverlay(null);
+      setConjOv(null);
+      setCamLocked(false);
+    };
+  }, [engine, catalog, scenario]);
+  React.useEffect(() => {
+    if (!conjOv) return;
+    conjOv.setSetup(conjSetup);
+    setConjRev(conjOv.revision);
+  }, [conjOv, conjSetup]);
+  React.useEffect(() => conjOv?.setSettings(conjSettings), [conjOv, conjSettings]);
+  const analyses = React.useMemo(() => (conjOv && conjRev ? conjOv.analyses : []), [conjOv, conjRev]);
+
+  // EU SST conjunctions (Large vs. Large, stored; collision avoidance, this tab only), matched to the catalogue.
+  const conjEvents = React.useMemo<MatchedConjunction[]>(() => {
+    const find = (o: ConjunctionObject) =>
+      (o.norad !== null ? lookups.norad.get(o.norad) : undefined) ?? (o.cospar ? lookups.cospar.get(o.cospar.toUpperCase()) : undefined) ?? null;
+    return [...(ca.events ?? []), ...(eusst.dataset?.lvsl ?? [])].map((ev) => ({ ev, p: find(ev.primary), s: find(ev.secondary) }));
+  }, [eusst.dataset, ca.events, lookups]);
+  const shownConj = React.useMemo(() => {
+    const nowMs = nowMin * 60000;
+    const list = conjEvents.filter((m) => keepConjunction(m.ev, conjList, nowMs));
+    return conjList === "upcoming" ? list.sort((a, b) => a.ev.tcaMs - b.ev.tcaMs) : list.sort((a, b) => b.ev.tcaMs - a.ev.tcaMs);
+  }, [conjEvents, conjList, nowMin]);
+  const upcomingConj = React.useMemo(() => conjEvents.filter((m) => m.ev.tcaMs >= nowMin * 60000).length, [conjEvents, nowMin]);
+
+  /** The camera rides with the primary, at a range that shows the closest approach. */
+  const lockRic = React.useCallback(
+    (view: RicView, rangeKm?: number) => {
+      if (!conjOv) return;
+      const c = overallClosest(conjOv.analyses);
+      const r = rangeKm ?? (c ? Math.min(20000, Math.max(2, c.ap.rangeKm * 6)) : 300);
+      setFollow(false);
+      conjOv.lockCamera(view, r);
+    },
+    [conjOv]
+  );
+
+  const analyseEvent = (m: MatchedConjunction) => {
+    if (m.p === null || m.s === null || !engine) return;
+    const tca = m.ev.tcaMs;
+    setActiveConj(m.ev.eventId);
+    setSourceEvent(m.ev);
+    setConjSetup({ primary: m.p, secondaries: [m.s], window: [tca - 3 * HOUR, tca + 3 * HOUR] });
+    fitTo(tca - 3 * HOUR, tca + 3 * HOUR);
+    setInOut([null, null]);
+    setLoop(false);
+    engine.setPlaying(false);
+    engine.setTime(tca);
+    setShowRic(true);
+    focusAfterAnalysis.current = true;
+  };
+
+  // After "Analyse": the clock at the closest approach found here, the camera riding with the primary.
+  React.useEffect(() => {
+    if (!focusAfterAnalysis.current || !conjOv || !engine) return;
+    focusAfterAnalysis.current = false;
+    const c = overallClosest(analyses);
+    if (c) engine.setTime(c.ap.tMs);
+    window.setTimeout(() => {
+      if (engineRef.current?.currentOverlay !== conjOv) return;
+      if (engine.currentViewMode === "3d") lockRic("ir");
+      else conjOv.flyToPrimary();
+    }, 60);
+  }, [analyses, conjOv, engine, lockRic]);
+
+  const setConjSetupManual = (next: ConjunctionSetup) => {
+    if (sourceEvent && (next.primary !== conjSetup.primary || next.secondaries.join() !== conjSetup.secondaries.join())) {
+      setSourceEvent(null);
+      setActiveConj(null);
+    }
+    setConjSetup(next);
+  };
+
+  const loadCa = async (username: string, password: string) => {
+    setCa((c) => ({ ...c, loading: true, error: null }));
+    try {
+      const res = await fetch("/api/eusst-ca", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error ? `${j.message}: ${j.error}` : j.message);
+      setCa({ loading: false, error: null, events: j.events, generated: j.generated });
+    } catch (e) {
+      setCa((c) => ({ ...c, loading: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  };
+
+  // ---- GEO overlay ---------------------------------------------------------------
+  const geoRef = React.useRef({ geoSettings, geoInterest, geoLon, geoWf, geoFor, geoSpec });
+  geoRef.current = { geoSettings, geoInterest, geoLon, geoWf, geoFor, geoSpec };
+  const computeGeo = React.useCallback(
+    (ov: GeoOverlay) => {
+      if (!engine) return;
+      const t = engine.simMs();
+      const { geoSpec: spec } = geoRef.current;
+      const a = t - spec.backDays * 86400e3;
+      const b = t + Math.max(spec.aheadDays * 86400e3, 3600e3);
+      setGeoProgress(0);
+      setGeoError(null);
+      ov.computeWaterfall(a, b, (f) => setGeoProgress(f))
+        .then((wf) => {
+          if (engineRef.current?.currentOverlay !== ov) return;
+          setGeoWf(wf);
+          setGeoFor([a, b]);
+          setGeoProgress(null);
+        })
+        .catch((e) => {
+          setGeoProgress(null);
+          if (!(e instanceof Error && e.message === "cancelled")) setGeoError(`The waterfall could not be computed: ${e instanceof Error ? e.message : String(e)}`);
+        });
+    },
+    [engine]
+  );
+  React.useEffect(() => {
+    if (!engine || !catalog || scenario !== "geo") return;
+    const r = geoRef.current;
+    const ov = new GeoOverlay(engine, r.geoSettings);
+    engine.setOverlay(ov);
+    ov.setInterest(r.geoInterest);
+    ov.setLonRange(r.geoLon);
+    setGeoOv(ov);
+    // Reuse the last waterfall while the clock is inside it.
+    const t = engine.simMs();
+    if (r.geoWf && r.geoFor && t >= r.geoFor[0] && t <= r.geoFor[1]) {
+      ov.waterfall = r.geoWf;
+      ov.revision++;
+      engine.markColorsDirty();
+    } else {
+      computeGeo(ov);
+    }
+    ov.flyToLonRange(r.geoLon, engine.currentViewMode === "2d");
+    return () => {
+      ov.cancelWaterfall();
+      if (engine.currentOverlay === ov) engine.setOverlay(null);
+      setGeoOv(null);
+      setGeoProgress(null);
+    };
+  }, [engine, catalog, scenario, computeGeo]);
+  React.useEffect(() => geoOv?.setSettings(geoSettings), [geoOv, geoSettings]);
+  React.useEffect(() => geoOv?.setInterest(geoInterest), [geoOv, geoInterest]);
+  React.useEffect(() => geoOv?.setLonRange(geoLon), [geoOv, geoLon]);
+  const geoCssCache = React.useRef(new Map<number, string>());
+  const geoColorOf = React.useCallback(
+    (i: number, slot: number) => {
+      if (geoSettings.colorBy === "drift" && geoWf) return DRIFT_HEX[geoWf.cls[slot] ?? "unknown"];
+      const packed = engine?.basePacked[i] ?? 0;
+      let css = geoCssCache.current.get(packed);
+      if (!css) {
+        const c = unpack(packed, { red: 0, green: 0, blue: 0, alpha: 0 });
+        css = `rgb(${Math.round(c.red * 255)},${Math.round(c.green * 255)},${Math.round(c.blue * 255)})`;
+        geoCssCache.current.set(packed, css);
+      }
+      return css;
+    },
+    [geoSettings.colorBy, geoWf, engine]
+  );
+  const toggleInterest = (i: number) => setGeoInterest((l) => (l.includes(i) ? l.filter((x) => x !== i) : [...l, i]));
+
   // ---- Time ------------------------------------------------------------------
   const play = React.useCallback(
     (dir: 1 | -1) => {
@@ -470,9 +725,11 @@ export default function App() {
       return fitTo(a, b);
     }
     if (scenario === "country" && scanResult) return fitTo(scanResult.range[0], scanResult.range[1]);
+    if (scenario === "conjunction" && conjSetup.window[1] > conjSetup.window[0]) return fitTo(conjSetup.window[0], conjSetup.window[1]);
+    if (scenario === "geo" && geoFor) return fitTo(geoFor[0], geoFor[1]);
     if (scenario === "sensor" && snap?.sensor.startedMs) return fitTo(snap.sensor.startedMs, Math.max(t, snap.sensor.startedMs + HOUR));
     setRange([t - 3 * HOUR, t + 3 * HOUR]);
-  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo]);
+  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor]);
 
   const focusEvent = (e: ReentryEvent) => {
     if (!engine) return;
@@ -484,6 +741,29 @@ export default function App() {
     const target = w / 45000; // the window in about 45 s
     engine.setMultiplier([...SPEEDS].reverse().find((s) => s <= target) ?? 1);
     engine.setPlaying(true);
+  };
+
+  /** Loops slowly through the closest approach (about 20 s per pass). */
+  const playEncounter = () => {
+    if (!engine) return;
+    const c = overallClosest(analyses);
+    if (!c) return;
+    const a = analyses[c.k];
+    const half = a.zooms.find((z) => z.tMs === c.ap.tMs)?.halfWidthMs ?? 60e3;
+    const t0 = c.ap.tMs - half;
+    const t1 = c.ap.tMs + half;
+    setInOut([t0, t1]);
+    setLoop(true);
+    engine.setTime(t0);
+    const target = (t1 - t0) / 20000;
+    engine.setMultiplier([...SPEEDS].reverse().find((v) => v <= target) ?? 1);
+    engine.setPlaying(true);
+  };
+
+  const goToConj = (ms: number) => {
+    if (!engine) return;
+    engine.setPlaying(false);
+    engine.setTime(ms);
   };
 
   // ---- Country scan ------------------------------------------------------------
@@ -573,6 +853,79 @@ export default function App() {
           };
         });
     }
+    if (scenario === "conjunction") {
+      const rows: TimeTrack[] = analyses.map((a, k) => {
+        const color = secondaryHex(k);
+        const c = a.closest;
+        const limit = c ? Math.max(100, c.rangeKm * 10) : 0;
+        const w = Math.max(30e3, (a.endMs - a.startMs) / 500);
+        const o = objects[a.secondary];
+        return {
+          id: `s${a.secondary}`,
+          label: o?.name ?? `#${a.secondary}`,
+          sublabel: c ? `closest ${fmtKm(c.rangeKm)}` : "no approach in the window",
+          color,
+          active: false,
+          onSelect: () => c && goToConj(c.tMs),
+          items: a.approaches
+            .filter((ap) => ap.rangeKm <= limit)
+            .slice(0, 200)
+            .map((ap, j) => ({
+              key: `${ap.tMs}-${j}`,
+              start: ap.tMs - w,
+              end: ap.tMs + w,
+              peak: ap.tMs,
+              color,
+              faint: ap !== c,
+              title: `${o?.name}: ${fmtKm(ap.rangeKm)} from the primary at ${fmtUtc(ap.tMs)} (double-click to jump)`,
+            })),
+        };
+      });
+      for (const m of shownConj.slice(0, 40)) {
+        const e = m.ev;
+        const color = e.source === "ca" ? "#ff4d6d" : "#ffd166";
+        rows.push({
+          id: `eu-${e.source}-${e.eventId}`,
+          label: `${e.primary.name} ↔ ${e.secondary.name}`,
+          sublabel: `EU SST ${e.source === "ca" ? "CA" : "L vs L"} · ${e.missKm === null ? "—" : fmtKm(e.missKm)}`,
+          color,
+          active: e.eventId === activeConj,
+          onSelect: () => analyseEvent(m),
+          items: [
+            ...e.history
+              .filter((h) => h.productId !== e.productId)
+              .map((h, j) => ({
+                key: `${h.productId}-${j}`,
+                start: h.tcaMs - 10 * 60e3,
+                end: h.tcaMs + 10 * 60e3,
+                color,
+                faint: true,
+                title: `Earlier EU SST TCA${h.publishMs ? ` (${fmtUtc(h.publishMs, false)})` : ""}: ${fmtUtc(h.tcaMs)}, ${h.missKm === null ? "—" : fmtKm(h.missKm)}`,
+              })),
+            {
+              key: "tca",
+              start: e.tcaMs - 10 * 60e3,
+              end: e.tcaMs + 10 * 60e3,
+              peak: e.tcaMs,
+              color,
+              title: `EU SST TCA ${fmtUtc(e.tcaMs)}, miss ${e.missKm === null ? "—" : fmtKm(e.missKm)} (double-click to jump)`,
+            },
+          ],
+        });
+      }
+      return rows;
+    }
+    if (scenario === "geo" && geoFor) {
+      return [
+        {
+          id: "wf",
+          label: "Waterfall window",
+          sublabel: `${geoWf?.ids.length ?? 0} GEO objects`,
+          color: "#4cc9f0",
+          items: [{ key: "wf", start: geoFor[0], end: geoFor[1], color: "#4cc9f0", title: "Time span of the waterfall plot" }],
+        },
+      ];
+    }
     if (scenario === "sensor" && engine?.sensor && range) {
       const ground = engine.sensor.ground;
       const limit = sensorCfg.maxSunElevationDeg * DEG;
@@ -604,7 +957,7 @@ export default function App() {
     }
     return [];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, snap?.sensor.startedMs]);
+  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf]);
 
   const tracksTitle =
     scenario === "reentry"
@@ -615,7 +968,11 @@ export default function App() {
           : `Passes over ${countryUnit?.name ?? ""} while playing`
         : scenario === "sensor"
           ? "Utsteinen"
-          : undefined;
+          : scenario === "conjunction"
+            ? "Close approaches to the primary · EU SST conjunctions"
+            : scenario === "geo"
+              ? "GEO"
+              : undefined;
 
   // ---- Legend and capture caption -----------------------------------------------
   const scenarioLegend = React.useMemo<LegendEntry[] | null>(() => {
@@ -633,8 +990,25 @@ export default function App() {
       if (reSettings.showAois && selectedMatch) out.push({ color: AOI_HEX, label: "EU SST area of interest" });
       return out;
     }
+    if (scenario === "conjunction" && conjSetup.primary !== null) {
+      const out: LegendEntry[] = [{ color: PRIMARY_HEX, label: `${objects[conjSetup.primary]?.name ?? ""} (primary)` }];
+      conjSetup.secondaries.forEach((i, k) => out.push({ color: secondaryHex(k), label: objects[i]?.name ?? String(i) }));
+      return out;
+    }
+    if (scenario === "geo") {
+      const out: LegendEntry[] =
+        geoSettings.colorBy === "drift"
+          ? [
+              { color: DRIFT_HEX.kept, label: "Station-kept" },
+              { color: DRIFT_HEX.east, label: "Drifting east" },
+              { color: DRIFT_HEX.west, label: "Drifting west" },
+            ]
+          : legendEntries(display.colorMode, topCountries);
+      if (geoInterest.length) out.push({ color: INTEREST_HEX, label: "Objects of interest (labelled)" });
+      return out;
+    }
     return null;
-  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch]);
+  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch, conjSetup, objects, geoSettings.colorBy, geoInterest.length, display.colorMode, topCountries]);
 
   const captureSpec = (): OverlaySpec => {
     const t = SCENARIOS.find((s) => s.id === scenario)!;
@@ -663,6 +1037,16 @@ export default function App() {
         ? `${e.cospar} | ${e.norad ?? "—"} · window ${fmtUtc(e.windowStartMs, false)} – ${fmtUtc(e.windowEndMs, false).slice(11)} · ${riskLabel(e.risk)} · data: EU SST`
         : `${shownEvents.length} events · data: EU SST`;
       if (e && reSettings.showCorridor) gradient = { css: rampStops(), from: "lower", to: "higher", label: "re-entry probability" };
+    } else if (scenario === "conjunction") {
+      const pName = conjSetup.primary !== null ? (objects[conjSetup.primary]?.name ?? "") : "";
+      const c = overallClosest(analyses);
+      title = pName ? `Conjunction · ${pName}${conjSetup.secondaries.length === 1 ? ` ↔ ${objects[conjSetup.secondaries[0]]?.name ?? ""}` : ""}` : "Conjunctions";
+      subtitle = c
+        ? `closest approach ${fmtKm(c.ap.rangeKm)} at ${fmtUtc(c.ap.tMs)} · SGP4, orbital data: Space-Track.org${sourceEvent ? " · event: EU SST" : ""}`
+        : "orbital data: Space-Track.org";
+    } else if (scenario === "geo") {
+      title = "GEO belt";
+      subtitle = `${fmtInt(snap?.shown ?? 0)} objects · ${fmtLon(geoLon[0])} – ${fmtLon(geoLon[1])} · orbital data: Space-Track.org`;
     }
     return { enabled: true, title, subtitle, legend, gradient };
   };
@@ -770,6 +1154,9 @@ export default function App() {
   const scenarioInfo = SCENARIOS.find((s) => s.id === scenario)!;
   const tabs = scenario === "catalogue" ? BASE_TABS : [{ id: "scenario" as Tab, label: scenarioInfo.short }, ...BASE_TABS];
   const profileShown = scenario === "country" && !!countryOv && showProfile && !flat;
+  const ricShown = scenario === "conjunction" && !!conjOv && showRic && conjSetup.primary !== null;
+  const waterfallShown = scenario === "geo" && !!geoOv && showWaterfall;
+  const plotShown = ricShown || waterfallShown;
   const catalogAgeMs = catalog ? nowMin * 60000 - catalog.medianEpochMs : 0;
   const eusstTone = eusstAgeTone(eusst.dataset, nowMin * 60000);
 
@@ -778,6 +1165,8 @@ export default function App() {
     if (scenario === "country") countryOv?.flyTo(flat ? "top" : "side", countryLocked);
     else if (scenario === "sensor") engine.flyToSensor();
     else if (scenario === "reentry" && selectedMatch) reentryOv?.flyToSelected();
+    else if (scenario === "conjunction" && conjSetup.primary !== null) conjOv?.flyToPrimary();
+    else if (scenario === "geo") geoOv?.flyToLonRange(geoLon, flat);
     else engine.flyHome();
   };
 
@@ -786,10 +1175,14 @@ export default function App() {
       ? { icon: "flag" as const, title: `View ${countryUnit?.name ?? "the country"}`, onClick: () => countryOv?.flyTo("side", countryLocked) }
       : scenario === "reentry"
         ? { icon: "target" as const, title: "Fly to the selected re-entry", onClick: () => reentryOv?.flyToSelected(), disabled: !selectedMatch }
-        : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
+        : scenario === "conjunction"
+          ? { icon: "target" as const, title: "Fly to the primary", onClick: () => conjOv?.flyToPrimary(), disabled: conjSetup.primary === null }
+          : scenario === "geo"
+            ? { icon: "target" as const, title: "Show the plot's longitudes of the GEO belt", onClick: () => geoOv?.flyToLonRange(geoLon, flat) }
+            : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
 
   return (
-    <div className={`app${movieOpen ? " app--framing" : ""}`}>
+    <div className={`app${movieOpen ? " app--framing" : ""}${plotShown ? " app--plot" : ""}`}>
       <div ref={containerRef} className="viewer" />
 
       {status.phase !== "ready" && (
@@ -811,7 +1204,14 @@ export default function App() {
 
       {catalog && (
         <>
-          <ScenarioBar value={scenario} onChange={changeScenario} badges={currentEventCount ? { reentry: String(currentEventCount) } : undefined} />
+          <ScenarioBar
+            value={scenario}
+            onChange={changeScenario}
+            badges={{
+              ...(currentEventCount ? { reentry: String(currentEventCount) } : {}),
+              ...(upcomingConj ? { conjunction: String(upcomingConj) } : {}),
+            }}
+          />
 
           <aside className={`sidebar glass${panelOpen ? "" : " is-collapsed"}`}>
             <header className="sidebar__head">
@@ -854,12 +1254,12 @@ export default function App() {
                       ⚠ elements {fmtDuration(catalogAgeMs)} old
                     </button>
                   )}
-                  {scenario === "reentry" && eusst.dataset && eusstTone !== "ok" && (
+                  {(scenario === "reentry" || scenario === "conjunction") && eusst.dataset && eusstTone !== "ok" && (
                     <button
                       type="button"
                       className={`sidebar__status-warn${eusstTone === "bad" ? " is-bad" : ""}`}
                       onClick={() => setTab("scenario")}
-                      title="Re-entry predictions change with every EU SST report. Update them at the top of the Re-entries tab."
+                      title="EU SST predictions change with every new product. Update them at the top of this tab."
                     >
                       ⚠ EU SST data {fmtDuration(Date.now() - Date.parse(eusst.dataset.generated))} old
                     </button>
@@ -959,6 +1359,74 @@ export default function App() {
                       onOrbitMode={setOrbitMode}
                     />
                   )}
+                  {tab === "scenario" && scenario === "conjunction" && (
+                    <ConjunctionPanel
+                      state={eusst}
+                      onReload={loadEusst}
+                      events={shownConj}
+                      totalEvents={conjEvents.length}
+                      listMode={conjList}
+                      onListMode={setConjList}
+                      ca={ca}
+                      onLoadCa={loadCa}
+                      activeEvent={activeConj}
+                      onAnalyse={analyseEvent}
+                      objects={objects}
+                      selected={selected}
+                      setup={conjSetup}
+                      onSetup={setConjSetupManual}
+                      analyses={analyses}
+                      sourceEvent={sourceEvent}
+                      onGoTo={goToConj}
+                      onPlayEncounter={playEncounter}
+                      markRange={[Math.min(...markRange), Math.max(...markRange)]}
+                      settings={conjSettings}
+                      onSettings={(v) => setConjSettings((prev) => ({ ...prev, ...v }))}
+                      showPlot={showRic}
+                      onShowPlot={setShowRic}
+                      cameraLocked={camLocked}
+                      onCamera={(view) => {
+                        if (view) lockRic(view);
+                        else {
+                          conjOv?.unlockCamera();
+                          conjOv?.flyToPrimary();
+                        }
+                      }}
+                      onFlyPrimary={() => conjOv?.flyToPrimary()}
+                      flat={flat}
+                      orbitMode={orbitMode}
+                      onOrbitMode={setOrbitMode}
+                      simMs={snap?.simMs ?? Date.now()}
+                    />
+                  )}
+                  {tab === "scenario" && scenario === "geo" && (
+                    <GeoPanel
+                      waterfall={geoWf}
+                      progress={geoProgress}
+                      error={geoError}
+                      computedFor={geoFor}
+                      spec={geoSpec}
+                      onSpec={setGeoSpec}
+                      onCompute={() => geoOv && computeGeo(geoOv)}
+                      objects={objects}
+                      geoMask={geoOv?.isGeo ?? null}
+                      geoCount={geoOv?.geoIds.length ?? 0}
+                      interest={geoInterest}
+                      onInterest={setGeoInterest}
+                      selected={selected}
+                      onSelect={setSelected}
+                      settings={geoSettings}
+                      onSettings={(v) => setGeoSettings((prev) => ({ ...prev, ...v }))}
+                      lonRange={geoLon}
+                      onLonRange={setGeoLon}
+                      onShow3d={() => geoOv?.flyToLonRange(geoLon, flat)}
+                      showPlot={showWaterfall}
+                      onShowPlot={setShowWaterfall}
+                      orbitMode={orbitMode}
+                      onOrbitMode={setOrbitMode}
+                      simMs={snap?.simMs ?? Date.now()}
+                    />
+                  )}
                   {tab === "objects" && filterResult && (
                     <ObjectsPanel
                       catalog={catalog}
@@ -973,6 +1441,11 @@ export default function App() {
                       sensorActive={sensorShown}
                       swatch={swatch}
                       tick={observedCount}
+                      mine={myObjects}
+                      onMine={setMyObjects}
+                      mineLabels={myLabels}
+                      onMineLabels={setMyLabels}
+                      mineMissing={myMissing}
                     />
                   )}
                   {tab === "display" && (
@@ -1044,6 +1517,45 @@ export default function App() {
             <ProfilePanel overlay={countryOv} objects={objects} selected={selected} onSelect={setSelected} onClose={() => setShowProfile(false)} />
           )}
 
+          {ricShown && engine && conjSetup.primary !== null && (
+            <RicPlot
+              analyses={analyses}
+              objects={objects}
+              primary={conjSetup.primary}
+              window={conjSetup.window}
+              getTime={simNow}
+              onTime={(ms) => engine.setTime(ms)}
+              onClose={() => setShowRic(false)}
+              onView3d={flat ? null : (view, rangeKm) => lockRic(view, rangeKm)}
+              cameraLocked={camLocked}
+              revision={conjRev}
+            />
+          )}
+
+          {waterfallShown && engine && (
+            <WaterfallPlot
+              waterfall={geoWf}
+              revision={geoOv?.revision ?? 0}
+              progress={geoProgress}
+              objects={objects}
+              interest={geoInterest}
+              selected={selected}
+              colorOf={geoColorOf}
+              colorKey={`${geoSettings.colorBy}|${display.colorMode}|${topCountries.join(",")}`}
+              dimOthers={geoSettings.dimOthers}
+              lonRange={geoLon}
+              onLonRange={setGeoLon}
+              getTime={simNow}
+              onTime={(ms) => engine.setTime(ms)}
+              onPick={(i) => {
+                toggleInterest(i);
+                setSelected(i);
+              }}
+              onClose={() => setShowWaterfall(false)}
+              onShow3d={() => geoOv?.flyToLonRange(geoLon, flat)}
+            />
+          )}
+
           {snap && range && (
             <TimeBar
               simMs={snap.simMs}
@@ -1078,7 +1590,7 @@ export default function App() {
             sensorActive={sensorActive}
             odEnabled={odEnabled}
             extra={scenarioLegend}
-            className={profileShown ? "legend--above-profile" : ""}
+            className={profileShown ? "legend--above-profile" : plotShown ? "legend--beside-plot" : ""}
             wide={
               scenario === "reentry" && selectedMatch && reSettings.showCorridor ? (
                 <div className="sigma-ramp">

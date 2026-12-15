@@ -5,6 +5,10 @@ import { Filters, EMPTY_FILTERS, isFiltering } from "@/lib/filters";
 import { fmtInt } from "@/lib/format";
 import { Button, Chip, Segmented, Toggle } from "../ui/controls";
 import { VirtualList } from "../ui/VirtualList";
+import { ObjectPicker } from "./ObjectPicker";
+
+/** "Add the N listed" only for a filtered list up to this size. */
+const MAX_ADD_LISTED = 500;
 
 type SortKey = "norad" | "name" | "perigee" | "launch" | "seen";
 
@@ -32,6 +36,11 @@ export function ObjectsPanel({
   sensorActive,
   swatch,
   tick,
+  mine,
+  onMine,
+  mineLabels,
+  onMineLabels,
+  mineMissing,
 }: {
   catalog: Catalog;
   countries: CountryCount[];
@@ -45,11 +54,26 @@ export function ObjectsPanel({
   sensorActive: boolean;
   swatch: (o: SpaceObject) => string;
   tick: number;
+  /** The user's own objects ("My objects"), in the order they were added. */
+  mine: number[];
+  onMine: (indices: number[]) => void;
+  mineLabels: boolean;
+  onMineLabels: (v: boolean) => void;
+  /** Objects in the list that are not in this catalogue (e.g. decayed). */
+  mineMissing: number;
 }) {
   const [sort, setSort] = React.useState<SortKey>("norad");
   const [countryQuery, setCountryQuery] = React.useState("");
   const [countriesOpen, setCountriesOpen] = React.useState(false);
+  const [mineOpen, setMineOpen] = React.useState(filters.mineOnly);
   const objects = catalog.objects;
+  const mineSet = React.useMemo(() => new Set(mine), [mine]);
+  const toggleMine = (i: number) => onMine(mineSet.has(i) ? mine.filter((x) => x !== i) : [...mine, i]);
+  const listedNew = React.useMemo(() => indices.filter((i) => !mineSet.has(i)), [indices, mineSet]);
+  const offerAddListed = isFiltering(filters) && !filters.mineOnly;
+  const canAddListed = offerAddListed && indices.length <= MAX_ADD_LISTED && listedNew.length > 0;
+  // Objects of the list that the other filters hide while "only my objects" is on.
+  const mineHidden = filters.mineOnly ? mine.length - indices.length : 0;
 
   const sorted = React.useMemo(() => {
     const ids = indices.slice();
@@ -167,6 +191,90 @@ export function ObjectsPanel({
         )}
       </div>
 
+      <div className={`ui-dropdown mine${mineOpen ? " is-open" : ""}`}>
+        <button type="button" className="ui-dropdown__head" onClick={() => setMineOpen(!mineOpen)}>
+          <span className="ui-chevron" aria-hidden />
+          <span className="mine__star" aria-hidden>
+            ★
+          </span>
+          My objects
+          <span className="ui-dropdown__value">{mine.length ? `${mine.length}${filters.mineOnly ? " · only these shown" : ""}` : "None"}</span>
+        </button>
+        {mineOpen && (
+          <div className="ui-dropdown__body">
+            <Toggle
+              label="Show only my objects"
+              hint={mineHidden > 0 ? `${mineHidden} hidden by the other filters` : "the other filters still apply"}
+              checked={filters.mineOnly}
+              disabled={!mine.length && !filters.mineOnly}
+              onChange={(v) => onFilters({ ...filters, mineOnly: v })}
+            />
+            <Toggle label="Label them" hint="their names on the globe and the map" checked={mineLabels} onChange={onMineLabels} />
+            <div className="conj-pick">
+              <ObjectPicker objects={objects} onPick={(i) => onMine([...mine, i])} exclude={(i) => mineSet.has(i)} placeholder="Add: name, NORAD or COSPAR id" />
+              <Button onClick={() => selected !== null && onMine([...mine, selected])} disabled={selected === null || mineSet.has(selected)} title="Add the selected object">
+                Add selected
+              </Button>
+            </div>
+            {(offerAddListed || mine.length > 0) && (
+              <div className="conj-actions">
+                {offerAddListed && (
+                  <Button
+                    onClick={() => onMine([...mine, ...listedNew])}
+                    disabled={!canAddListed}
+                    title={indices.length > MAX_ADD_LISTED ? `Narrow the list to ${MAX_ADD_LISTED} objects or fewer first` : "Add every object in the list below"}
+                  >
+                    Add the {fmtInt(listedNew.length)} listed
+                  </Button>
+                )}
+                {mine.length > 0 && (
+                  <Button
+                    onClick={() => {
+                      onMine([]);
+                      if (filters.mineOnly) onFilters({ ...filters, mineOnly: false });
+                    }}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+            )}
+            {mine.length > 0 && (
+              <div className="conj-list mine__list">
+                {mine.map((i) => {
+                  const o = objects[i];
+                  return (
+                    <div key={i} className={`conj-obj conj-obj--click${selected === i ? " is-selected" : ""}`} onClick={() => onSelect(i)}>
+                      <span className="ui-dot" style={{ background: swatch(o) }} />
+                      <span className="conj-obj__name">
+                        {o.name} <span className="ui-muted small">{o.norad}</span>
+                      </span>
+                      <span className="ui-muted small conj-obj__num">{o.regime}</span>
+                      <button
+                        type="button"
+                        className="ui-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleMine(i);
+                        }}
+                        aria-label={`Remove ${o.name}`}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {mineMissing > 0 && <p className="ui-muted small">{mineMissing} more not in this catalogue (decayed or not downloaded); kept in the list.</p>}
+            <p className="ui-muted small">
+              Kept in this browser. The ☆ at the end of each row below adds or removes an object. For their orbits, choose <i>Filtered</i> under Orbits
+              while only your objects are shown.
+            </p>
+          </div>
+        )}
+      </div>
+
       <Toggle
         label="Only objects seen by the sensor"
         checked={filters.observedOnly}
@@ -203,24 +311,32 @@ export function ObjectsPanel({
         activeIndex={activeRow}
         renderRow={(i) => {
           const o = objects[i];
+          const isMine = mineSet.has(i);
           return (
-            <button
-              type="button"
-              className={`obj-row${i === selected ? " is-selected" : ""}`}
-              onClick={() => onSelect(i === selected ? null : i)}
-            >
-              <span className="ui-dot" style={{ background: swatch(o) }} />
-              <span className="obj-row__name" title={o.name}>
-                {o.name}
-              </span>
-              <span className="obj-row__meta">
-                {o.country || "—"} · {o.regime}
-              </span>
-              <span className="obj-row__id">
-                {observed?.[i] ? <span className="obj-row__seen" title="Observed by the sensor">●</span> : null}
-                {o.norad}
-              </span>
-            </button>
+            <div className={`obj-line${i === selected ? " is-selected" : ""}`}>
+              <button type="button" className="obj-row" onClick={() => onSelect(i === selected ? null : i)}>
+                <span className="ui-dot" style={{ background: swatch(o) }} />
+                <span className="obj-row__name" title={o.name}>
+                  {o.name}
+                </span>
+                <span className="obj-row__meta">
+                  {o.country || "—"} · {o.regime}
+                </span>
+                <span className="obj-row__id">
+                  {observed?.[i] ? <span className="obj-row__seen" title="Observed by the sensor">●</span> : null}
+                  {o.norad}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`obj-row__star${isMine ? " is-on" : ""}`}
+                onClick={() => toggleMine(i)}
+                aria-pressed={isMine}
+                title={isMine ? "Remove from my objects" : "Add to my objects"}
+              >
+                {isMine ? "★" : "☆"}
+              </button>
+            </div>
           );
         }}
       />

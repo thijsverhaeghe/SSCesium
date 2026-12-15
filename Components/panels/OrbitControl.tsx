@@ -10,6 +10,8 @@ const SCENARIO_OPTION: Partial<Record<ScenarioId, { label: string; title: string
   sensor: { label: "Observed", title: "Most recently observed objects (up to 300)" },
   country: { label: "Over the country", title: "Objects over the country right now" },
   reentry: { label: "Re-entry objects", title: "All objects in the re-entry list that are still in orbit" },
+  conjunction: { label: "Primary and secondaries", title: "The objects of the conjunction" },
+  geo: { label: "Objects of interest", title: "The GEO objects you picked" },
 };
 
 export function orbitOptions(scenario: ScenarioId): { value: OrbitMode; label: string; title?: string }[] {
@@ -19,7 +21,7 @@ export function orbitOptions(scenario: ScenarioId): { value: OrbitMode; label: s
   ];
   const own = SCENARIO_OPTION[scenario];
   if (own) out.push({ value: "scenario", ...own });
-  if (scenario !== "reentry") out.push({ value: "filtered", label: "Filtered", title: "All filtered objects (up to 300)" });
+  if (scenario !== "reentry" && scenario !== "conjunction") out.push({ value: "filtered", label: "Filtered", title: "All filtered objects (up to 300)" });
   return out;
 }
 

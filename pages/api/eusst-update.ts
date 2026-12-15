@@ -2,8 +2,9 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { isAuthorized } from "@/lib/siteAuth";
 import { minUpdateMinutes, nextUpdateAllowedMs, runUpdate } from "@/lib/eusstServer";
 
-// Downloads the current EU SST re-entry predictions and stores them for
-// everyone using the site (see lib/eusstServer.ts).
+// Downloads the current EU SST re-entry predictions and Large vs. Large
+// conjunctions and stores them for everyone using the site (see
+// lib/eusstServer.ts).
 // Body: { username, password }: the user's own EU SST account, used once to sign
 // in and not stored. A server account (EUSST_USERNAME / EUSST_PASSWORD) is never
 // used here; only the optional scheduled refresh (eusst-cron.ts) uses it.
@@ -42,7 +43,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       message:
         storage === "none"
           ? "Downloaded, but no persistent storage is configured (set up Vercel Blob)."
-          : `EU SST data updated: ${dataset.events.length} events, ${upcoming} current or upcoming${pdfsFetched ? `, ${pdfsFetched} new report PDF${pdfsFetched > 1 ? "s" : ""}` : ""}.`,
+          : `EU SST data updated: ${dataset.events.length} re-entry events, ${upcoming} current or upcoming${pdfsFetched ? `, ${pdfsFetched} new report PDF${pdfsFetched > 1 ? "s" : ""}` : ""}; ${
+              dataset.lvsl ? `${dataset.lvsl.length} Large vs. Large conjunction${dataset.lvsl.length === 1 ? "" : "s"}` : "Large vs. Large conjunctions unavailable"
+            }.`,
       count: dataset.events.length,
       upcoming,
       storage,

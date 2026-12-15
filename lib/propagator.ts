@@ -2,6 +2,8 @@
 // WebGL as a fallback, and the library's (WASM, f64) CPU path in a pool of Web
 // Workers otherwise (also used beyond 69 days from the TLE epochs, where the
 // f32 GPU kernels refuse to run). The main-thread CPU path is the last resort.
+// Resonant deep-space orbits (GEO, Molniya) more than 10 days from their epoch
+// are redone on the CPU: the GPU kernels get them wrong there.
 // Output layout is always [x, y, z, vx, vy, vz] per object in TEME, km and
 // km/s; objects that fail to propagate (e.g. decayed) are returned as NaN.
 
@@ -49,6 +51,22 @@ const MIN_RADIUS_KM = 6300;
 /** sgp4.gl's GPU kernels are f32 and refuse |t| >= 1e5 min (~69 d) from epoch. */
 const GPU_MAX_MINUTES = 99_000;
 const MAX_RADIUS_KM = 2.0e6;
+/**
+ * sgp4.gl's GPU kernels integrate the deep-space resonance terms (1-day: GEO;
+ * half-day: Molniya) in at most 20 steps of 720 min, so beyond ±14,400 min
+ * (10 days) from the epoch they return a frozen mean longitude: positions
+ * thousands of km off. Those objects are redone with the f64 CPU path.
+ */
+const GPU_RESONANCE_MINUTES = 14_000;
+
+/** SGP4's resonance test (dsinit), with a margin: the CPU path is exact for any object. */
+function isResonant(line2: string): boolean {
+  const nRadMin = (parseFloat(line2.substring(52, 63)) * 2 * Math.PI) / 1440;
+  const ecc = parseFloat("0." + line2.substring(26, 33).trim());
+  const oneDay = nRadMin > 0.00347 && nRadMin < 0.00528; // periods ~1190–1810 min
+  const halfDay = nRadMin >= 0.0082 && nRadMin <= 0.0093 && ecc >= 0.49;
+  return oneDay || halfDay;
+}
 
 export class Propagator {
   readonly count: number;
@@ -64,14 +82,19 @@ export class Propagator {
   private readonly minutes: Float64Array;
   private readonly epochMin: number;
   private readonly epochMax: number;
+  /** Objects in a resonant deep-space orbit (see GPU_RESONANCE_MINUTES). */
+  private readonly resonant: Int32Array;
+  /** Resonant objects redone on the CPU by the last GPU call. */
+  lastCpuFixed = 0;
   private gpu: Gpu | null = null;
   private setId: number | null = null;
   private pool: CpuPool | null = null;
   private busy = false;
   disposed = false;
 
-  private constructor(constants: Constants[], epochMs: Float64Array) {
+  private constructor(constants: Constants[], epochMs: Float64Array, resonant: Int32Array) {
     this.constants = constants;
+    this.resonant = resonant;
     this.epochMs = epochMs;
     this.baseEpochMs = Float64Array.from(epochMs);
     this.count = constants.length;
@@ -90,11 +113,13 @@ export class Propagator {
     const kept = new Uint8Array(objects.length);
     const constants: Constants[] = [];
     const epochs: number[] = [];
+    const resonant: number[] = [];
     for (const o of objects) {
       try {
         const el = WasmElements.from_tle(enc.encode(o.name), enc.encode(o.line1), enc.encode(o.line2));
         const c = WasmConstants.from_elements(el);
         el.free();
+        if (isResonant(o.line2)) resonant.push(constants.length);
         constants.push(c);
         epochs.push(o.epochMs);
         kept[o.index] = 1;
@@ -102,7 +127,7 @@ export class Propagator {
         // rejected by SGP4 (bad elements); dropped from the catalogue
       }
     }
-    const p = new Propagator(constants, Float64Array.from(epochs));
+    const p = new Propagator(constants, Float64Array.from(epochs), Int32Array.from(resonant));
     await p.setBackend(preference);
     // Worker pool for f64 CPU propagation, started in the background.
     try {
@@ -205,6 +230,7 @@ export class Propagator {
       if (this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES) {
         this.lastUsed = this.kind;
         out = await this.gpu.propagate_registered_f32(this.setId, this.minutes);
+        this.fixResonant(out);
       } else if (this.pool) {
         this.lastUsed = "CPU";
         out = await this.pool.propagate(ms, n);
@@ -219,6 +245,20 @@ export class Propagator {
       this.lastDurationMs = performance.now() - t0;
       this.busy = false;
     }
+  }
+
+  /** Redo, on the CPU, the resonant objects the GPU kernels get wrong (see GPU_RESONANCE_MINUTES). */
+  private fixResonant(out: Float32Array) {
+    let fixed = 0;
+    for (let k = 0; k < this.resonant.length; k++) {
+      const i = this.resonant[k];
+      const m = this.minutes[i];
+      if (m > GPU_RESONANCE_MINUTES || m < -GPU_RESONANCE_MINUTES) {
+        this.cpuState(i, m, out, i * 6);
+        fixed++;
+      }
+    }
+    this.lastCpuFixed = fixed;
   }
 
   private cpuState(i: number, minutes: number, out: Float32Array | Float64Array, o: number) {

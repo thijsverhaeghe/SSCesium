@@ -349,12 +349,23 @@ const TRIGGER_LABEL: Record<NonNullable<EusstDataset["trigger"]>, string> = {
   scheduled: "by the scheduled refresh",
 };
 
-/** Data freshness and the update form, at the top of the panel. */
-function DataStatus({ state, onReload }: { state: EusstState; onReload: () => void }) {
+/** Data freshness and the update form, at the top of the Re-entries and Conjunctions panels. */
+export function EusstDataStatus({
+  state,
+  onReload,
+  staleText = "Re-entry predictions change with every new EU SST report",
+  openWhenOld = true,
+}: {
+  state: EusstState;
+  onReload: () => void;
+  staleText?: string;
+  /** Open the update form when the data is more than a day old (or missing). */
+  openWhenOld?: boolean;
+}) {
   const ds = state.dataset;
   const nowMs = Date.now();
   const tone = eusstAgeTone(ds, nowMs);
-  const [open, setOpen] = React.useState(tone === "bad");
+  const [open, setOpen] = React.useState(tone === "bad" && (openWhenOld || !ds));
   const [username, setUsername] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [token, setToken] = React.useState("");
@@ -366,7 +377,7 @@ function DataStatus({ state, onReload }: { state: EusstState; onReload: () => vo
 
   const update = async (body: object) => {
     setBusy(true);
-    setStatus({ ok: true, text: "Downloading the re-entry predictions from EU SST… (up to a minute)" });
+    setStatus({ ok: true, text: "Downloading the re-entry predictions and Large vs. Large conjunctions from EU SST… (up to a minute)" });
     try {
       const res = await fetch("/api/eusst-update", {
         method: "POST",
@@ -401,7 +412,7 @@ function DataStatus({ state, onReload }: { state: EusstState; onReload: () => vo
       </div>
       {tone !== "ok" && ds && (
         <p className="small ui-warn">
-          Re-entry predictions change with every new EU SST report; these are {fmtDuration(nowMs - generatedMs)} old. Update for the latest windows.
+          {staleText}; this data is {fmtDuration(nowMs - generatedMs)} old. Update for the latest.
         </p>
       )}
       {open && (
@@ -441,7 +452,8 @@ function DataStatus({ state, onReload }: { state: EusstState; onReload: () => vo
             <KeyValue
               rows={[
                 ["Last download", `${fmtUtc(generatedMs, false)}${ds.trigger ? `, ${TRIGGER_LABEL[ds.trigger]}` : ""}`],
-                ["Events", fmtInt(ds.events.length)],
+                ["Re-entry events", fmtInt(ds.events.length)],
+                ["Large vs. Large conjunctions", ds.lvsl ? fmtInt(ds.lvsl.length) : ds.lvslError ? "unavailable" : "not in this download"],
                 ["Stored", state.storage ?? "—"],
                 ["Automatic refresh", state.scheduledRefresh ? "daily (scheduled)" : "off"],
               ]}
@@ -476,7 +488,7 @@ export function ReentryPanel(p: ReentryPanelProps) {
 
   return (
     <>
-      <DataStatus state={state} onReload={p.onReload} />
+      <EusstDataStatus state={state} onReload={p.onReload} />
       <Section title="Re-entry events" aside={ds ? <span className="ui-muted small">{fmtInt(p.events.length)} shown</span> : undefined}>
         {state.loading && !ds && (
           <p className="ui-muted">

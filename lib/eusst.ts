@@ -87,6 +87,60 @@ export interface ReentryEvent {
   history: WindowHistoryItem[];
 }
 
+// ---------------------------------------------------------------------------
+// Conjunctions: EU SST's Large vs. Large screening (/api/ca/lvsl, every EU SST
+// user) and an organisation's own collision-avoidance events (/api/ca/event,
+// only for organisations with registered satellites; never stored on the site).
+// Distances arrive in metres and speeds in m/s (CDM convention); stored in km, km/s.
+
+export type ConjunctionSource = "lvsl" | "ca";
+
+export interface ConjunctionObject {
+  name: string;
+  norad: number | null;
+  cospar: string;
+  hbrM: number | null; // hard-body radius
+  apogeeKm: number | null;
+  perigeeKm: number | null;
+  size: string | null;
+  regime: string | null;
+  status: string | null;
+  orbitSource: string | null; // e.g. SPCAT, an EU SST catalogue
+}
+
+export interface ConjunctionHistoryItem {
+  productId: string;
+  publishMs: number | null;
+  tcaMs: number;
+  missKm: number | null;
+  radialKm: number | null;
+  pc: number | null;
+}
+
+export interface ConjunctionEvent {
+  source: ConjunctionSource;
+  eventId: string;
+  updateMs: number | null;
+  totalProducts: number;
+  productId: string;
+  publishMs: number | null;
+  provider: string | null;
+  originator: string | null;
+  tcaMs: number;
+  missKm: number | null;
+  /** Relative position of the secondary at TCA (R, T, N), km; null where not given. */
+  rtnKm: [number | null, number | null, number | null];
+  rtnSigmaKm: [number | null, number | null, number | null];
+  relSpeedKms: number | null;
+  pc: number | null;
+  scaledPc: number | null;
+  pcMethod: string | null;
+  risk: string | null;
+  primary: ConjunctionObject;
+  secondary: ConjunctionObject;
+  history: ConjunctionHistoryItem[];
+}
+
 export interface EusstDataset {
   version: 1;
   generated: string; // ISO time of the download
@@ -94,6 +148,10 @@ export interface EusstDataset {
   /** How the download was triggered (never the account name). */
   trigger?: "user-account" | "server-account" | "scheduled";
   events: ReentryEvent[];
+  /** Large vs. Large conjunctions (absent in downloads made before they were added). */
+  lvsl?: ConjunctionEvent[];
+  /** Why the Large vs. Large list could not be downloaded, if it could not. */
+  lvslError?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +291,74 @@ export function eventFromApi(e: Raw): ReentryEvent | null {
     aoiOverflights: overflights(p.reentryOverflights),
     firOverflights: overflights(p.flightInformationRegionsOverflights),
     regionOverflights: overflights(p.globalRegionsOverflights),
+    history: [],
+  };
+}
+
+const km = (m: number | null) => (m === null ? null : m / 1000);
+const noradOf = (v: unknown) => {
+  const t = str(v) ?? (typeof v === "number" ? String(v) : null);
+  return t && /^\d+$/.test(t) ? parseInt(t, 10) : null;
+};
+
+function conjObject(p: Raw, side: "primary" | "secondary", lvsl: boolean): ConjunctionObject {
+  const cap = side === "primary" ? "primary" : "secondary";
+  return {
+    name: str(p[`${cap}ObjectName`]) ?? "Unknown object",
+    norad: noradOf(lvsl ? p[`${cap}ObjectDesignator`] : p[`${cap}NoradId`]),
+    cospar:
+      str(p[`${cap}ObjectInternationalDesignator`]) ?? str(p[`${cap}InternationalDesignator`]) ?? "",
+    hbrM: num(p[`${cap}ObjectHBR`]),
+    apogeeKm: num(p[`${cap}ObjectApogee`]),
+    perigeeKm: num(p[`${cap}ObjectPerigee`]),
+    size: str(p[`${cap}ObjectSize`]),
+    regime: str(p[`${cap}ObjectOrbitRegime`]),
+    status: str(p[`${cap}ObjectStatus`]),
+    orbitSource: str(p[`${cap}Source`]),
+  };
+}
+
+/** One product (Large vs. Large or CA) -> history item (null without a TCA). */
+export function conjunctionHistoryItem(p: Raw): ConjunctionHistoryItem | null {
+  const tcaMs = parseUtc(p.tca);
+  if (tcaMs === null) return null;
+  return {
+    productId: str(p.productID) ?? str(p.productId) ?? String(p.id ?? ""),
+    publishMs: parseUtc(p.publishDate),
+    tcaMs,
+    missKm: km(num(p.missDistance)),
+    radialKm: km(num(p.relativePositionR)),
+    pc: num(p.collisionProbability) ?? num(p.poC),
+  };
+}
+
+/** One /api/ca/lvsl/event or /api/ca/event item -> ConjunctionEvent (null without a TCA). */
+export function conjunctionFromApi(e: Raw, source: ConjunctionSource): ConjunctionEvent | null {
+  const p = (e.lastProduct ?? {}) as Raw;
+  const tcaMs = parseUtc(p.tca);
+  if (tcaMs === null) return null;
+  const lvsl = source === "lvsl";
+  const relV = num(p.relativeVelocity);
+  return {
+    source,
+    eventId: str(e.eventId) ?? str(p.eventId) ?? String(e.id ?? ""),
+    updateMs: parseUtc(e.updateDate),
+    totalProducts: num(e.totalProducts) ?? 1,
+    productId: str(p.productID) ?? str(p.productId) ?? String(p.id ?? ""),
+    publishMs: parseUtc(p.publishDate),
+    provider: str(p.provider),
+    originator: str(p.originator),
+    tcaMs,
+    missKm: km(num(p.missDistance)),
+    rtnKm: [km(num(p.relativePositionR)), km(num(p.relativePositionT)), km(num(p.relativePositionN))],
+    rtnSigmaKm: [km(num(p.relativePositionRUncertainty)), km(num(p.relativePositionTUncertainty)), km(num(p.relativePositionNUncertainty))],
+    relSpeedKms: relV === null ? null : relV / 1000,
+    pc: num(p.collisionProbability) ?? num(p.poC),
+    scaledPc: num(p.scaledCollisionProbability) ?? num(p.scaledPoC),
+    pcMethod: str(p.poCMethod),
+    risk: str(p.eventRiskCurrent),
+    primary: conjObject(p, "primary", lvsl),
+    secondary: conjObject(p, "secondary", lvsl),
     history: [],
   };
 }

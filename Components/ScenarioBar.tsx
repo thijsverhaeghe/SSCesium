@@ -31,6 +31,21 @@ const ICONS: Record<ScenarioId, React.ReactNode> = {
       <path d="M3 3l9.5 9.5M6.5 3l7.5 7.5M3 6.5l7.5 7.5" />
     </svg>
   ),
+  // Two paths crossing near a point
+  conjunction: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 17c5-1 9-4 12-9M6 4c2 5 6 9 15 11" />
+      <circle cx="12.6" cy="11.4" r="2.2" />
+    </svg>
+  ),
+  // Ring around the Earth with a satellite
+  geo: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="3.2" />
+      <ellipse cx="12" cy="12" rx="9.5" ry="4" />
+      <circle cx="20.3" cy="10" r="1.3" />
+    </svg>
+  ),
 };
 
 /** Scenario switcher at the top of the screen. */

@@ -109,6 +109,10 @@ export interface EngineSnapshot {
 }
 
 const MAX_ORBITS = 300;
+/** Name labels for the user's own objects ("My objects" in the Objects tab). */
+const MAX_TAGGED = 150;
+export const TAG_HEX = "#ffd166";
+const MIN_ZOOM_M = 150_000;
 const MAX_ELLIPSOIDS = 100;
 const ORBIT_SAMPLES = 180;
 const MAX_EPOCHS_PER_BATCH = 8; // sensor epochs propagated per loop iteration
@@ -221,6 +225,12 @@ export class SceneEngine {
   private selMarker: Cesium.PointPrimitive;
   private selLabels: Cesium.LabelCollection;
   private selLabel: Cesium.Label;
+  private tagged: number[] = [];
+  private tagLabels: Cesium.Label[] = [];
+  private tagDirty = false;
+  private tagSeq = -1;
+  /** Incremented by each applyPositions (positions or visibility changed). */
+  private applySeq = 0;
   private orbits: Cesium.PolylineCollection;
   private orbitIds: number[] = [];
   private orbitTimeMs = 0;
@@ -288,7 +298,7 @@ export class SceneEngine {
     const scene = viewer.scene;
     scene.globe.enableLighting = true;
     scene.fog.enabled = false;
-    scene.screenSpaceCameraController.minimumZoomDistance = 150_000;
+    scene.screenSpaceCameraController.minimumZoomDistance = MIN_ZOOM_M;
     scene.screenSpaceCameraController.maximumZoomDistance = 5e8;
     viewer.clock.clockStep = Cesium.ClockStep.SYSTEM_CLOCK_MULTIPLIER;
     viewer.clock.clockRange = Cesium.ClockRange.UNBOUNDED;
@@ -375,6 +385,7 @@ export class SceneEngine {
     }
     this.filterMask = new Uint8Array(n).fill(1);
     this.filtered = Array.from({ length: n }, (_, i) => i);
+    this.setTagged([]); // indices of the previous catalogue
     this.valid = new Uint8Array(n);
     this.shown = new Uint8Array(n);
     this.shownCount = 0;
@@ -412,6 +423,7 @@ export class SceneEngine {
     }
     this.applyColors();
     this.updateSelection();
+    this.updateTags();
     this.followOnMap();
     this.updateOrbits();
     this.updateEllipsoids();
@@ -660,6 +672,7 @@ export class SceneEngine {
     this.shownCount = shownCount;
     this.positionsDirty = false;
     this.appliedMs = this.displayMs;
+    this.applySeq++;
   }
 
   private get sensorShown() {
@@ -963,6 +976,15 @@ export class SceneEngine {
     this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
   }
 
+  /**
+   * Lets the camera come within metres of what it is locked on (conjunctions). With a
+   * camera transform, Cesium measures the zoom limit from the transform's origin, and
+   * the usual 150 km limit (which keeps the camera off the ground) would stop it far away.
+   */
+  setCloseZoom(close: boolean) {
+    this.viewer.scene.screenSpaceCameraController.minimumZoomDistance = close ? 2 : MIN_ZOOM_M;
+  }
+
   setSensorDisplay(next: Partial<SensorDisplaySettings>) {
     this.sensorDisplay = { ...this.sensorDisplay, ...next };
     if (next.showFor !== undefined || next.forRangeKm !== undefined || next.showRings !== undefined) {
@@ -1181,6 +1203,7 @@ export class SceneEngine {
 
   select(index: number | null) {
     this.selected = index;
+    this.tagDirty = true;
     if (index === null) this.setFollow(false);
     if (this.display.orbitMode === "selected") this.orbitsDirty = true;
     this.ellipsoidListTime = 0;
@@ -1234,6 +1257,60 @@ export class SceneEngine {
     out.y = (-this.rotS * s[0] + this.rotC * s[1]) * 1000;
     out.z = s[2] * 1000;
     return out;
+  }
+
+  /** Labels the user's own objects with their names (at most MAX_TAGGED); hidden objects get none. */
+  setTagged(indices: number[]) {
+    this.tagged = indices.filter((i) => i >= 0 && i < this.n).slice(0, MAX_TAGGED);
+    while (this.tagLabels.length < this.tagged.length) {
+      this.tagLabels.push(
+        this.selLabels.add({
+          // A valid point: the 2D map projects hidden labels too.
+          position: new Cesium.Cartesian3(7e6, 0, 0),
+          text: "",
+          font: "600 11px system-ui, sans-serif",
+          fillColor: Cesium.Color.fromCssColorString(TAG_HEX),
+          showBackground: true,
+          backgroundColor: Cesium.Color.fromCssColorString("rgba(10,16,28,0.65)"),
+          backgroundPadding: new Cesium.Cartesian2(5, 3),
+          pixelOffset: new Cesium.Cartesian2(8, -8),
+          horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+          verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+          show: false,
+        })
+      );
+    }
+    for (let k = 0; k < this.tagLabels.length; k++) {
+      const label = this.tagLabels[k];
+      if (k < this.tagged.length) label.text = this.objects[this.tagged[k]]?.name ?? "";
+      else label.show = false;
+    }
+    this.tagDirty = true;
+  }
+
+  private updateTags() {
+    const pv = this.displayPV;
+    if (!pv || (!this.tagDirty && this.tagSeq === this.applySeq)) return;
+    this.tagDirty = false;
+    this.tagSeq = this.applySeq;
+    const flat = this.viewMode === "2d";
+    const c = this.rotC;
+    const s = this.rotS;
+    for (let k = 0; k < this.tagged.length; k++) {
+      const i = this.tagged[k];
+      const label = this.tagLabels[k];
+      // The selected object has its own label.
+      const show = this.shown[i] === 1 && i !== this.selected;
+      if (show) {
+        const o = i * 6;
+        const x = pv[o];
+        const y = pv[o + 1];
+        label.position = flat
+          ? new Cesium.Cartesian3((c * x + s * y) * 1000, (-s * x + c * y) * 1000, pv[o + 2] * 1000)
+          : new Cesium.Cartesian3(x * 1000, y * 1000, pv[o + 2] * 1000);
+      }
+      if (label.show !== show) label.show = show;
+    }
   }
 
   private updateSelection() {

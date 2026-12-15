@@ -15,6 +15,7 @@
   --accent-ink: #04131b;
   --good: #3ddc84;
   --warn: #ffd166;
+  --mine: #ffd166; /* "My objects": the stars and their labels on the globe (engine TAG_HEX) */
   --bad: #ff6b6b;
   --radius: 14px;
   --radius-sm: 9px;
@@ -420,6 +421,12 @@ input {
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--line);
+  /* Too long for the panel: scroll within the control rather than widen the panel. */
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ui-segmented::-webkit-scrollbar {
+  display: none;
 }
 .ui-segmented button {
   flex: 1;
@@ -793,6 +800,68 @@ input {
   min-width: 50px;
   text-align: right;
 }
+/* A list row: the object (selects it) and its star (My objects). */
+.obj-line {
+  height: 100%;
+  display: flex;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+.obj-line:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.obj-line.is-selected {
+  background: rgba(76, 201, 240, 0.16);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.obj-line .obj-row {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  border-bottom: 0;
+  padding-right: 2px;
+}
+.obj-line .obj-row:hover {
+  background: transparent;
+}
+.obj-row__star {
+  flex: 0 0 28px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 14px;
+  cursor: pointer;
+  opacity: 0;
+}
+.obj-line:hover .obj-row__star,
+.obj-row__star:focus-visible,
+.obj-row__star.is-on {
+  opacity: 1;
+}
+.obj-row__star:hover,
+.obj-row__star.is-on {
+  color: var(--mine);
+}
+@media (hover: none) {
+  .obj-row__star {
+    opacity: 0.7;
+  }
+}
+.mine__star {
+  color: var(--mine);
+  margin-right: -2px;
+}
+.mine__list {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.mine .ui-dropdown__body > p,
+.mine .conj-pick,
+.mine .conj-actions {
+  margin: 0;
+}
+
 .obj-row__seen {
   color: var(--good);
   margin-right: 5px;
@@ -1739,7 +1808,7 @@ a.ui-btn {
 }
 .event-card__codes {
   display: grid;
-  grid-template-columns: 30px 1fr;
+  grid-template-columns: 40px 1fr;
   gap: 6px;
   align-items: start;
 }
@@ -1907,7 +1976,7 @@ a.ui-btn {
 }
 
 /* While the movie dialog is open, only the view is shown. */
-.app--framing :is(.scenario-bar, .sidebar, .map-tools, .object-card, .profile, .timebar, .legend, .hover-tip) {
+.app--framing :is(.scenario-bar, .sidebar, .map-tools, .object-card, .profile, .plot-dock, .timebar, .legend, .hover-tip) {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.18s ease;
@@ -2031,7 +2100,7 @@ a.ui-btn {
 }
 
 /* ------------------------------------------------------------- responsive */
-@media (max-width: 1180px) {
+@media (max-width: 1440px) {
   .scenario-bar__pill button:not(.is-active) .scenario-bar__label {
     display: none;
   }
@@ -2069,10 +2138,364 @@ a.ui-btn {
     max-height: 45vh;
   }
   .legend,
-  .profile {
+  .profile,
+  .plot-dock {
     display: none;
   }
   .timebar__speeds button:nth-child(n + 6) {
     display: none;
   }
+}
+
+/* -------------------------------------------------------------- plot dock */
+.plot-dock {
+  position: fixed;
+  z-index: 9;
+  right: 14px;
+  bottom: calc(var(--timebar-h, 64px) + 24px);
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 8px;
+  border-radius: 14px;
+  min-width: 0;
+}
+.plot-dock__grip {
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  border-top-left-radius: 14px;
+  border-left: 2px solid rgba(76, 201, 240, 0.55);
+  border-top: 2px solid rgba(76, 201, 240, 0.55);
+  touch-action: none;
+  z-index: 2;
+}
+.plot-dock__grip:hover {
+  border-color: var(--accent);
+}
+.plot-dock__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-left: 8px;
+  margin-bottom: 4px;
+}
+.plot-dock__title {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+.plot-dock__title b {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plot-dock__tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-left: 8px;
+  margin-bottom: 4px;
+}
+.plot-dock__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.plot-seg button {
+  flex: none;
+}
+.app--plot .legend--beside-plot {
+  right: calc(var(--plot-w, 0px) + 28px);
+}
+.app--plot .object-card {
+  max-height: calc(100vh - 62px - var(--plot-h, 0px) - var(--timebar-h, 64px) - 52px);
+  min-height: 140px;
+}
+
+/* ------------------------------------------------------------- RIC plot */
+.ric {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ric__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-size: 11.5px;
+}
+.ric__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  padding: 1px 4px;
+  border-radius: 6px;
+  cursor: default;
+}
+button.ric__legend-item {
+  cursor: pointer;
+}
+.ric__legend-item.is-focus {
+  background: rgba(255, 255, 255, 0.07);
+}
+.ric__legend-item b {
+  font-family: var(--mono);
+  font-weight: 600;
+  margin-left: 2px;
+}
+.ric__main {
+  flex: 1;
+  min-height: 120px;
+  width: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+.ric__main:active {
+  cursor: grabbing;
+}
+.ric__strip {
+  width: 100%;
+  cursor: ew-resize;
+  touch-action: none;
+  border-top: 1px solid var(--line);
+}
+.ric__controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.ric__clock {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.ric__empty,
+.waterfall__empty {
+  margin: auto;
+  text-align: center;
+  padding: 20px;
+}
+
+/* ------------------------------------------------------------ waterfall */
+.waterfall {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.waterfall__canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  cursor: crosshair;
+  touch-action: none;
+}
+.waterfall__tip {
+  position: absolute;
+  pointer-events: none;
+  display: grid;
+  gap: 1px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--glass-strong);
+  border: 1px solid var(--line-strong);
+  font-size: 11.5px;
+  max-width: 220px;
+  z-index: 2;
+}
+.waterfall__busy {
+  position: absolute;
+  right: 12px;
+  top: 8px;
+  font-size: 11px;
+  color: var(--warn);
+}
+
+/* ------------------------------------------------- conjunction & GEO tabs */
+.conj-card {
+  border: 1px solid var(--line);
+  border-left: 3px solid #ffd166;
+  border-radius: 10px;
+  padding: 9px 10px 10px;
+  background: rgba(255, 255, 255, 0.025);
+  display: grid;
+  gap: 5px;
+}
+.conj-card.is-selected {
+  border-color: var(--accent);
+  background: rgba(76, 201, 240, 0.07);
+}
+.conj-card.is-past {
+  opacity: 0.8;
+}
+.conj-card__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.conj-card__when {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.conj-card__when.is-upcoming {
+  color: var(--warn);
+}
+.conj-card h3 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0;
+}
+.conj-card__ids {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.conj-card__kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  margin: 0;
+  font-size: 12px;
+}
+.conj-card__kv dt {
+  color: var(--muted);
+}
+.conj-card__kv dd {
+  margin: 0;
+}
+.conj-obj {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  min-width: 0;
+}
+.conj-obj--click {
+  cursor: pointer;
+}
+.conj-obj--click:hover,
+.conj-obj.is-selected {
+  background: rgba(76, 201, 240, 0.1);
+}
+.conj-obj__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conj-obj__num {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.conj-list {
+  display: grid;
+  gap: 6px;
+}
+.conj-row {
+  display: grid;
+  gap: 4px;
+}
+.conj-row__result {
+  display: grid;
+  gap: 3px;
+  padding: 0 6px 4px 22px;
+  font-size: 12px;
+  justify-items: start;
+}
+.conj-pick {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin-top: 6px;
+}
+.conj-pick .object-picker {
+  flex: 1;
+  min-width: 0;
+}
+.conj-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.object-picker {
+  position: relative;
+}
+.object-picker .ui-input {
+  width: 100%;
+}
+.object-picker__list {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  right: 0;
+  top: calc(100% + 3px);
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border-radius: 10px;
+  background: var(--glass-strong);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.object-picker__list button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  padding: 5px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+}
+.object-picker__list button:hover,
+.object-picker__list button.is-active {
+  background: rgba(76, 201, 240, 0.14);
+}
+.ca-loader {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ui-linkbtn {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.ui-linkbtn:hover {
+  text-decoration: underline;
+}
+.ui-chip--static {
+  cursor: default;
+}
+.geo-window {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 8px;
+  align-items: center;
 }

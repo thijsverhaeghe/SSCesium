@@ -2,9 +2,9 @@
 
 A browser viewer for the full Space-Track catalogue. Every object is propagated with
 SGP4 on the GPU ([sgp4.gl](https://github.com/Kayhan-Space/sgp4gl)) and drawn as a dot
-on a CesiumJS globe. Four scenarios share the same catalogue, filters and display settings:
+on a CesiumJS globe. Six scenarios share the same catalogue, filters and display settings:
 the whole catalogue, the optical sensor at Utsteinen, Antarctica (station 818), overflights
-of a country, and EU SST re-entry predictions.
+of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO belt.
 
 ![Viewer](./demo.png)
 
@@ -33,20 +33,58 @@ of a country, and EU SST re-entry predictions.
   the direction of flight, time ticks along the track, and EU SST's areas of interest with
   their share of the probability and the time of the first overflight. The card lists the
   overflown areas in time order. See *EU SST re-entry data*.
+- **Conjunctions and RPO.** One primary and up to 8 secondaries, taken from an EU SST
+  conjunction (*Analyse*) or picked from the catalogue (search by name, NORAD or COSPAR, or
+  *Use selected*). For each pair the times of closest approach (TCA) in the time window are
+  found with SGP4 (f64) and listed with the miss distance, its radial, in-track and
+  cross-track parts and the relative speed; EU SST's own values are shown next to them. The
+  *relative motion* plot shows each secondary's path in the primary's RIC frame (radial,
+  in-track, cross-track; EU SST calls it RTN), as in-track × radial, in-track × cross-track or
+  cross-track × radial, zoomed on the TCA, the current time or the whole window. A range
+  strip below it (log scale) and the buttons step between approaches and jump to the closest
+  one; the plot and the globe follow the same clock. *Ride with the primary* puts the 3D
+  camera in the primary's RIC frame (the same view as the plot, *3D view* in the plot), with
+  the R/I/C axes, dashed lines to the secondaries and their current ranges. *Play the
+  closest approach* loops a short window around the TCA at a speed that makes it last about
+  20 s. Time-window presets: ±30 min … ±3 d around the closest approach, the next 24 h, or the
+  time bar's range. The time bar has a row per secondary with its approaches. See *EU SST
+  conjunction data*.
+- **GEO belt.** Switches to the about 1,800 objects in the GEO regime (period 1,300–1,800
+  min; the Objects filter is restored when leaving the tab) and draws the GEO ring with
+  longitude marks. The *waterfall* plot shows each object's sub-satellite longitude against
+  time over a window around the clock (3–30 days back, 0–3 days ahead), coloured by drift:
+  station-kept (|drift| ≤ 0.1°/day), drifting east or west. Hovering a trace names the object;
+  clicking it adds it to the *objects of interest*, which are labelled on the globe with
+  their longitude (the others can be dimmed). Scroll to zoom in longitude, drag to pan; the
+  date strip on the left, the clock line or Shift + click/drag move the clock. Region presets
+  (Europe & Africa, Indian Ocean, Asia & Pacific, Americas) set the plot's range, which is
+  marked on the ring, and *Show these longitudes in 3D* points the camera at it.
+
+Both plots sit in a dock at the bottom right that can be resized from its top-left corner
+(the size is remembered) or closed; they are not part of recorded movies.
 
 ### Shared
 
 - **Whole catalogue live.** About 33,000 objects are propagated each frame (5-digit and
   Alpha-5 NORAD numbers). WebGPU is used if available, otherwise WebGL; the CPU path
-  (WebAssembly) runs in a pool of Web Workers.
+  (WebAssembly) runs in a pool of Web Workers. sgp4.gl's GPU kernels stop integrating the
+  deep-space resonance terms 10 days from the epoch, so resonant orbits (GEO, Molniya) more
+  than 10 days from their epoch are recomputed on the CPU (f64), about 10 ms per frame for
+  all of them.
 - **Objects, Display and Data tabs.** Search, filter and sort the catalogue; dot size,
   colours, orbit tracks, base map, lighting and sky; Space-Track download and GPU/CPU choice.
+- **My objects.** In the Objects tab, your own list of objects: add them with the ☆ at the
+  end of a row, the search box in *My objects*, *Add selected*, or *Add the N listed* (every
+  object of a filtered list, up to 500). *Show only my objects* filters the view to them
+  (combined with the other filters) in every scenario, and they are labelled with their
+  names on the globe and the map. The list is kept in the browser (NORAD ids).
 - **Orbits per scenario.** None, the selected object, the filtered objects, or the scenario's
-  own set: the objects the sensor observed, the objects over the country, or the re-entry
-  objects. The choice is remembered per scenario and is also in each scenario's tab.
+  own set: the objects the sensor observed, the objects over the country, the re-entry
+  objects, the primary and secondaries, or the GEO objects of interest. The choice is remembered per scenario and is also in each scenario's tab.
 - **Earth occlusion.** Dots and labels behind the Earth are hidden.
 - **Warnings.** The status row warns when the element sets are more than 3 days old and, in
-  the Re-entries scenario, when the EU SST data is more than 6 h old (red after 24 h).
+  the Re-entries and Conjunctions scenarios, when the EU SST data is more than 6 h old (red
+  after 24 h).
 - **Time bar.** Play forwards or backwards, step, speeds from 1× to 21,600×, an editable UTC
   time, *Now* and *Epoch*. The time axis can be dragged to scrub, scrolled to zoom
   (shift-scroll or right-drag to pan) and set to 1 h … 7 d or *Fit* the scenario. *In* and
@@ -64,12 +102,12 @@ of a country, and EU SST re-entry predictions.
   On the map every object is drawn at the point on the ground below it, and orbits are drawn
   as ground tracks (one period, centred on the current time). *Follow* keeps the object in
   the middle of the map without changing the zoom. Some views exist only on the globe: the
-  country column, *Side view*, *Keep the camera on the country*, the altitude profile and
-  the uncertainty ellipsoids. The sensor's field of regard, country borders and labels,
+  country column, *Side view*, *Keep the camera on the country*, the altitude profile, the
+  uncertainty ellipsoids, and the RIC camera and axes of the Conjunctions scenario. The sensor's field of regard, country borders and labels,
   and the re-entry corridor are drawn on both.
 - **Map buttons.** Top right: *2D*/*3D* switches between the map and the globe; the house
-  returns to the global view; the last button flies to the scenario's view (sensor, country
-  or selected re-entry).
+  returns to the global view; the last button flies to the scenario's view (sensor, country,
+  selected re-entry, the conjunction's primary or the waterfall's longitudes).
 
 ## Sensor model (indicative, not operational)
 
@@ -143,6 +181,24 @@ products). Signing in uses EU SST's OAuth2 password grant: the application is id
   probability of the track points that fall inside the AOI. Without an element set (decayed
   objects) the track is interpolated between EU SST's points. 30-day list entries (30DRL)
   have no track points or AOIs.
+
+## EU SST conjunction data
+
+The Conjunctions scenario uses the same API (collision avoidance, `/api/ca/…`).
+
+- **Large vs. Large (LvsL).** EU SST's screening of large objects against each other. Each
+  EU SST update (above) also downloads the LvsL events updated in the last 60 days, with the
+  product history of recent ones, and stores them with the re-entry data, for everyone with
+  the site password. The tab lists upcoming events, the last 30 days or all of them.
+- **Your organisation's events (CA).** *My organisation's collision-avoidance events* signs in
+  with your own EU SST account through `/api/eusst-ca` and shows the events in your browser
+  tab only: they are **never stored** on the site, and are gone when the tab is closed.
+  Accounts without collision-avoidance access get a clear message (EU SST answers 403).
+- **Method.** EU SST's values (TCA, miss distance, RTN components, probability) are shown as
+  they come. The site's own numbers come from SGP4 with the Space-Track element sets and are
+  indicative: element sets are not covariance-bearing ephemerides, and errors of a few km
+  at a few days from the epoch are normal. The panel warns when an element set is more than
+  3 days old.
 
 ## Password protection
 
@@ -234,17 +290,21 @@ pages/api/get-tle.ts      tells the client where the catalogue is (newest of Blo
 lib/catalogStore.ts       Blob naming and the newest-catalogue rule
 pages/api/update-tle.ts   Space-Track download (GP class, last 30 days, with metadata)
 pages/api/eusst-*.ts      EU SST update with a user's account (download + store), stored data, PDF reports,
-                          scheduled refresh (eusst-cron.ts)
+                          scheduled refresh (eusst-cron.ts), organisation CA events (eusst-ca.ts, never stored)
 vercel.json               Vercel Cron schedule for the EU SST refresh
 lib/eusstServer.ts        EU SST sign-in, download and storage (server only)
 lib/eusst.ts              EU SST data model and conversion from the API
 Components/App.tsx        state, boot sequence, scenarios, layout
 Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, ProfilePanel.tsx
-Components/panels/*       scenario tabs (Sensor, Country, Re-entries) and Objects, Display, Data
+Components/PlotDock.tsx   resizable dock for the plots; RicPlot.tsx (relative motion), WaterfallPlot.tsx (GEO)
+Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO), the object picker,
+                          and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
                           scenario overlays, background scans, frame capture, 3D/2D view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
-lib/scenarios/*           country and re-entry overlays (drawing, classification, camera)
+lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding) and GEO (ring, waterfall)
+                          overlays: drawing, classification, camera
+lib/conjunction.ts        closest-approach search and RIC decomposition (SGP4, f64)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
 lib/geo/*                 country borders (point-in-country) and geodesy
