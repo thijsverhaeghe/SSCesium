@@ -3,12 +3,15 @@
 import React from "react";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { DEG, sunElevationAt } from "@/lib/astro";
-import { Catalog, countCountries, subsetCatalog } from "@/lib/catalog";
+import { Catalog, REGIMES, countCountries, subsetCatalog } from "@/lib/catalog";
 import { baseColor, unpack } from "@/lib/colors";
 import {
   DisplaySettings,
   EngineSnapshot,
+  MAX_OBSERVED_TRACKS,
   OrbitMode,
+  REACH_IN_HEX,
+  REACH_OUT_HEX,
   SceneEngine,
   SensorDisplaySettings,
   ViewMode,
@@ -47,6 +50,7 @@ import {
 import { DEFAULT_GEO_SETTINGS, DRIFT_HEX, GeoOverlay, GeoSettings, INTEREST_HEX, Waterfall } from "@/lib/scenarios/geoOverlay";
 import { SCENARIOS, ScenarioId } from "@/lib/scenarios/types";
 import { DEFAULT_SENSOR, SensorConfig } from "@/lib/sensor";
+import { DEFAULT_REACH_VIEW, ReachScan, ReachView, reachConfig, startReachScan } from "@/lib/sensorReach";
 import { Legend, legendEntries } from "./Legend";
 import { MapTools } from "./MapTools";
 import { ObjectCard } from "./ObjectCard";
@@ -56,6 +60,7 @@ import { WaterfallPlot, fmtLon } from "./WaterfallPlot";
 import { RecordDialog } from "./RecordDialog";
 import { CaptureGuide } from "./CaptureGuide";
 import { ScenarioBar } from "./ScenarioBar";
+import { ReachBar } from "./ReachBar";
 import { SPEEDS, TimeBar, TimeTrack } from "./TimeBar";
 import { CaState, ConjListMode, ConjunctionPanel, MatchedConjunction, keepConjunction } from "./panels/ConjunctionPanel";
 import { CountryPanel } from "./panels/CountryPanel";
@@ -92,6 +97,38 @@ const CATALOG_OLD_MS = 3 * 86400e3; // warn when the element sets are older than
 const VIEW_KEY = "ssc-view-mode";
 /** "My objects" (Objects tab): NORAD ids, remembered in this browser. */
 const MY_OBJECTS_KEY = "ssc-my-objects";
+/** Sensor scenario: "only observed objects", the orbit style and how many, remembered in this browser. */
+const SENSOR_VIEW_KEY = "ssc-sensor-view";
+
+/** Sensor reach choices (criterion, window, only reachable, opacity), remembered in this browser. */
+const REACH_VIEW_KEY = "ssc-sensor-reach-2";
+
+function storedReachView(): ReachView {
+  const out = { ...DEFAULT_REACH_VIEW };
+  try {
+    const v = JSON.parse(localStorage.getItem(REACH_VIEW_KEY) ?? "{}") as Partial<ReachView>;
+    if (v.criterion === "for" || v.criterion === "model" || v.criterion === "observed") out.criterion = v.criterion;
+    if (v.hours === 24 || v.hours === 168) out.hours = v.hours;
+    if (typeof v.onlyReachable === "boolean") out.onlyReachable = v.onlyReachable;
+    if (typeof v.opacity === "number" && v.opacity > 0) out.opacity = Math.min(1, Math.max(0.01, v.opacity));
+  } catch {
+    /* defaults */
+  }
+  return out;
+}
+
+function storedSensorView(): Pick<SensorDisplaySettings, "observedOnly" | "trackStyle" | "maxTracks"> {
+  const out: Pick<SensorDisplaySettings, "observedOnly" | "trackStyle" | "maxTracks"> = { observedOnly: false, trackStyle: "orbit", maxTracks: 300 };
+  try {
+    const v = JSON.parse(localStorage.getItem(SENSOR_VIEW_KEY) ?? "{}") as Partial<SensorDisplaySettings>;
+    out.observedOnly = v.observedOnly === true;
+    out.trackStyle = v.trackStyle === "trail" ? "trail" : "orbit";
+    if (typeof v.maxTracks === "number" && v.maxTracks >= 1) out.maxTracks = Math.min(MAX_OBSERVED_TRACKS, Math.round(v.maxTracks));
+  } catch {
+    /* defaults */
+  }
+  return out;
+}
 
 export default function App() {
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -138,14 +175,38 @@ export default function App() {
     mapBrightness: 1,
   });
   const [sensorCfg, setSensorCfg] = React.useState<SensorConfig>(DEFAULT_SENSOR);
-  const [sensorView, setSensorView] = React.useState<SensorDisplaySettings>({
+  const [sensorView, setSensorView] = React.useState<SensorDisplaySettings>(() => ({
     showFor: true,
     forRangeKm: 6000,
     showRings: true,
     ellipsoidMode: "selected",
     ellipsoidScale: 50,
     ellipsoidSigma: 3,
-  });
+    ...storedSensorView(),
+  }));
+  React.useEffect(() => {
+    try {
+      const { observedOnly, trackStyle, maxTracks } = sensorView;
+      localStorage.setItem(SENSOR_VIEW_KEY, JSON.stringify({ observedOnly, trackStyle, maxTracks }));
+    } catch {
+      /* private mode: not remembered */
+    }
+  }, [sensorView]);
+  // Sensor reach: a screen of its own, with the clock stopped at reachStartMs, showing the
+  // orbits of the objects the sensor can detect in the window that starts then.
+  const [reachOn, setReachOn] = React.useState(false);
+  const [reachStartMs, setReachStartMs] = React.useState(0);
+  const reachReturn = React.useRef<{ playing: boolean; ms: number } | null>(null); // the clock when the screen opened
+  const [reachView, setReachView] = React.useState<ReachView>(storedReachView);
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(REACH_VIEW_KEY, JSON.stringify(reachView));
+    } catch {
+      /* private mode: not remembered */
+    }
+  }, [reachView]);
+  const [reachScan, setReachScan] = React.useState<{ key: string; scan: ReachScan; done: boolean } | null>(null);
+  const reachJob = React.useRef<{ cancel: () => void } | null>(null);
   const [odEnabled, setOdEnabled] = React.useState(true);
   const [backendPref, setBackendPref] = React.useState<BackendPreference>("gpu");
   const [nextDark, setNextDark] = React.useState<number | null | undefined>(undefined);
@@ -320,6 +381,112 @@ export default function App() {
     if (engine && filterResult) engine.setFilter(filterResult.mask, filterResult.indices);
   }, [engine, filterResult]);
 
+  // ---- Sensor reach ------------------------------------------------------------
+  // The scan behind "could see" / "could detect": rerun when its inputs change (after a
+  // pause, so that dragging a slider does not start a scan per step), kept otherwise.
+  const reachKey = React.useMemo(
+    () =>
+      reachOn && reachView.criterion !== "observed"
+        ? JSON.stringify([reachView.criterion, reachView.hours, reachStartMs, reachConfig(sensorCfg, reachView.criterion)])
+        : null,
+    [reachOn, reachView.criterion, reachView.hours, reachStartMs, sensorCfg]
+  );
+  const startReach = React.useCallback(() => {
+    const crit = reachView.criterion;
+    if (!engine || !catalog || !reachKey || crit === "observed") return;
+    reachJob.current?.cancel();
+    const job = startReachScan(engine, catalog.objects, sensorCfg, crit, reachStartMs, reachView.hours);
+    reachJob.current = job;
+    setReachScan({ key: reachKey, scan: job.scan, done: false });
+    job.promise
+      .then(() => {
+        if (reachJob.current !== job) return;
+        reachJob.current = null;
+        setReachScan((e) => (e && e.scan === job.scan ? { ...e, done: true } : e));
+      })
+      .catch(() => {
+        // Cancelled (another scan, or another scenario): scanned again when needed.
+        if (reachJob.current === job) reachJob.current = null;
+        setReachScan((e) => (e && e.scan === job.scan ? null : e));
+      });
+  }, [engine, catalog, reachKey, reachView.criterion, reachView.hours, reachStartMs, sensorCfg]);
+  React.useEffect(() => {
+    if (!reachKey || scenario !== "sensor" || !engine || !catalog) return;
+    if (reachScan && reachScan.key === reachKey) return;
+    const id = window.setTimeout(startReach, 400);
+    return () => window.clearTimeout(id);
+  }, [reachKey, scenario, engine, catalog, reachScan, startReach]);
+  // Turned off: stop a scan in progress (a finished one is kept).
+  React.useEffect(() => {
+    if (reachOn) return;
+    if (reachJob.current) {
+      reachJob.current.cancel();
+      reachJob.current = null;
+    }
+    setReachScan((e) => (e && !e.done ? null : e));
+  }, [reachOn]);
+  // A new catalogue: the flags of the old one do not apply.
+  React.useEffect(() => {
+    reachJob.current?.cancel();
+    reachJob.current = null;
+    setReachScan(null);
+  }, [catalog]);
+  // Opening stops the clock (the screen shows one moment); closing puts it back as it was
+  // (time, and running or not), so that the sensor view carries on where it left off.
+  const openReach = React.useCallback(() => {
+    if (!engine) return;
+    const ms = engine.simMs();
+    reachReturn.current = { playing: engine.viewer.clock.shouldAnimate, ms };
+    engine.setPlaying(false);
+    setReachStartMs(Math.round(ms));
+    setReachOn(true);
+  }, [engine]);
+  const closeReach = React.useCallback(() => {
+    setReachOn(false);
+    const back = reachReturn.current;
+    reachReturn.current = null;
+    if (!engine || !back) return;
+    if (engine.simMs() !== back.ms) engine.setTime(back.ms);
+    if (back.playing) engine.setPlaying(true);
+  }, [engine]);
+  const reachJumpDark = React.useCallback(() => {
+    if (!engine || typeof nextDark !== "number") return;
+    engine.setTime(nextDark);
+    setReachStartMs(nextDark);
+  }, [engine, nextDark]);
+  // "Detected": the simulation's flags, which do not change while the clock is stopped.
+  const reachFlags = reachView.criterion === "observed" ? (engine?.sensor?.observed ?? null) : (reachScan?.scan.flags ?? null);
+  const reachLive = reachView.criterion !== "observed" && !!reachScan && !reachScan.done;
+  React.useEffect(() => {
+    engine?.setReach({ enabled: reachOn, flags: reachFlags, live: reachLive, onlyReachable: reachView.onlyReachable, opacity: reachView.opacity });
+  }, [engine, reachOn, reachFlags, reachLive, reachView.onlyReachable, reachView.opacity]);
+  // Counts for the panel: refreshed with the snapshot while the flags fill in.
+  const reachTick = reachOn && reachLive ? Math.floor((snap?.simMs ?? 0) / 1000) + (snap?.sensor.observed ?? 0) + (snap?.scanning ?? 0) : 0;
+  const reachStats = React.useMemo(() => {
+    if (!reachOn || !catalog || !filterResult) return null;
+    const flags = reachFlags && reachFlags.length === catalog.objects.length ? reachFlags : null;
+    const rows = REGIMES.map((label) => ({ label: label as string, inReach: 0, total: 0 }));
+    const row = new Map(rows.map((r) => [r.label, r]));
+    let inReach = 0;
+    for (const i of filterResult.indices) {
+      const r = row.get(catalog.objects[i].regime);
+      const hit = flags ? flags[i] === 1 : false;
+      if (hit) inReach++;
+      if (r) {
+        r.total++;
+        if (hit) r.inReach++;
+      }
+    }
+    return { total: filterResult.indices.length, inReach, rows };
+    // reachTick: the flags change in place while a scan runs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reachOn, catalog, filterResult, reachFlags, reachScan?.done, reachTick]);
+  // Legend of the reach screen (orbits and dots share the colours), on screen and in screenshots.
+  const reachLegend: LegendEntry[] = [
+    { color: REACH_IN_HEX, label: reachView.criterion === "for" ? "Could see" : reachView.criterion === "model" ? "Could detect" : "Detected" },
+    ...(reachView.onlyReachable ? [] : [{ color: REACH_OUT_HEX, label: reachView.criterion === "observed" ? "Not yet detected" : "Out of reach" }]),
+  ];
+
   // Next dark window for the current site settings: refreshed per simulated
   // day, and as soon as the window found has started while the site is not dark.
   const simDay = snap ? Math.floor(snap.simMs / 86400000) : 0;
@@ -335,6 +502,7 @@ export default function App() {
   // ---- Scenario --------------------------------------------------------------
   const changeScenario = (id: ScenarioId) => {
     if (id === scenario) return;
+    if (reachOn) closeReach();
     // The GEO tab filters the catalogue to the GEO regime while it is open.
     if (scenario === "geo" && savedRegimes.current) {
       const back = savedRegimes.current;
@@ -1019,6 +1187,16 @@ export default function App() {
     if (scenario === "catalogue") {
       title = "Space object catalogue";
       subtitle = `${fmtInt(snap?.shown ?? 0)} objects · orbital data: Space-Track.org`;
+    } else if (scenario === "sensor" && reachOn) {
+      const crit = reachView.criterion;
+      const days = reachView.hours >= 48 ? `${Math.round(reachView.hours / 24)} days` : `${reachView.hours} h`;
+      const counts = reachStats ? `${fmtInt(reachStats.inReach)} of ${fmtInt(reachStats.total)} objects` : "Objects";
+      title = "Sensor reach · Utsteinen, Antarctica";
+      subtitle =
+        crit === "observed"
+          ? `${counts} detected by the simulation up to ${fmtUtc(reachStartMs, false)} · orbital data: Space-Track.org`
+          : `${counts} ${crit === "for" ? "in the field of regard" : "detectable"} in ${days} from ${fmtUtc(reachStartMs, false)} · orbital data: Space-Track.org`;
+      legend = reachLegend;
     } else if (scenario === "sensor") {
       title = "Optical sensor · Utsteinen, Antarctica";
       subtitle = `${fmtInt(observedCount)} objects observed`;
@@ -1081,8 +1259,9 @@ export default function App() {
   };
 
   // ---- Keyboard ------------------------------------------------------------------
-  const keyState = React.useRef({ movieOpen, busy, play });
-  keyState.current = { movieOpen, busy, play };
+  const reachScreen = scenario === "sensor" && reachOn;
+  const keyState = React.useRef({ movieOpen, busy, play, reachScreen });
+  keyState.current = { movieOpen, busy, play, reachScreen };
   React.useEffect(() => {
     if (!engine) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1091,6 +1270,7 @@ export default function App() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const k = keyState.current;
       if (k.movieOpen || k.busy) return;
+      if (k.reachScreen && e.key !== "Escape") return; // the reach screen keeps the clock stopped
       const clock = engine.viewer.clock;
       const step = Math.max(1000, Math.abs(clock.multiplier) * 1000) * (e.shiftKey ? 10 : 1);
       const now = engine.simMs();
@@ -1301,6 +1481,19 @@ export default function App() {
                       onReset={() => engine?.resetSensor()}
                       onJumpDark={() => nextDark && engine?.setTime(nextDark)}
                       onViewSensor={() => engine?.flyToSensor()}
+                      orbitMode={orbitMode}
+                      onOrbitMode={setOrbitMode}
+                      reach={{
+                        on: reachOn,
+                        onOpen: openReach,
+                        onClose: closeReach,
+                        view: reachView,
+                        onView: (v) => setReachView((prev) => ({ ...prev, ...v })),
+                        startMs: reachStartMs,
+                        scan: reachScan ? { ...reachScan.scan, done: reachScan.done } : null,
+                        stats: reachStats,
+                        onJumpDark: reachJumpDark,
+                      }}
                     />
                   )}
                   {tab === "scenario" && scenario === "country" && (
@@ -1556,7 +1749,21 @@ export default function App() {
             />
           )}
 
-          {snap && range && (
+          {snap && reachScreen && (
+            <ReachBar
+              site={sensorCfg.site.name}
+              criterion={reachView.criterion}
+              startMs={reachStartMs}
+              hours={reachView.hours}
+              scanning={reachScan && !reachScan.done ? snap.scanning : null}
+              building={snap.reach.building}
+              stats={reachStats}
+              onScreenshot={takeScreenshot}
+              busy={!!busy}
+              onClose={closeReach}
+            />
+          )}
+          {snap && range && !reachScreen && (
             <TimeBar
               simMs={snap.simMs}
               playing={snap.playing}
@@ -1587,9 +1794,10 @@ export default function App() {
             scenario={scenario}
             mode={display.colorMode}
             topCountries={topCountries}
-            sensorActive={sensorActive}
+            sensorActive={sensorActive && !reachScreen}
+            observedOnly={sensorView.observedOnly}
             odEnabled={odEnabled}
-            extra={scenarioLegend}
+            extra={reachScreen ? reachLegend : scenarioLegend}
             className={profileShown ? "legend--above-profile" : plotShown ? "legend--beside-plot" : ""}
             wide={
               scenario === "reentry" && selectedMatch && reSettings.showCorridor ? (

@@ -10,7 +10,8 @@ type Constants = InstanceType<typeof WasmConstants>;
 export type WorkerRequest =
   | { type: "init"; tles: [string, string, string][]; epochs: Float64Array }
   | { type: "epoch"; index: number; epochMs: number }
-  | { type: "prop"; id: number; ms: number };
+  | { type: "prop"; id: number; ms: number }
+  | { type: "propt"; id: number; times: Float64Array };
 
 export type WorkerResponse = { type: "ready"; count: number } | { type: "result"; id: number; buf: Float32Array };
 
@@ -41,18 +42,21 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
     if (msg.index >= 0 && msg.index < epochs.length) epochs[msg.index] = msg.epochMs;
     return;
   }
-  if (msg.type === "prop") {
+  if (msg.type === "prop" || msg.type === "propt") {
+    // "prop": every object at one time; "propt": each object at its own time (NaN: skipped).
+    const times = msg.type === "propt" ? msg.times : null;
     const n = consts.length;
     const out = new Float32Array(n * 6);
     for (let i = 0; i < n; i++) {
       const o = i * 6;
       const c = consts[i];
-      if (!c) {
+      const ms = times ? times[i] : (msg as { ms: number }).ms;
+      if (!c || ms !== ms) {
         out[o] = NaN;
         continue;
       }
       try {
-        const p = c.propagate((msg.ms - epochs[i]) / 60000);
+        const p = c.propagate((ms - epochs[i]) / 60000);
         const r = p.position;
         const v = p.velocity;
         p.free();

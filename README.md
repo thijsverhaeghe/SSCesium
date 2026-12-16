@@ -16,6 +16,32 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
 - **Utsteinen sensor.** The field of regard (FOR) of the zenith-pointing sensor and the
   colouring simulation, with an optional simple orbit determination (OD) and uncertainty
   ellipsoids. The model is described below. The time bar shows when the site is dark.
+  *Only observed objects* hides everything the sensor has not detected. The orbits of the
+  observed objects are drawn either as the full revolution or *from detection*: a trail that
+  starts where the sensor first detected the object and grows with the clock (at most one
+  revolution). A slider sets how many of the most recently observed objects get an orbit
+  (50 to 1,000; 300 by default). Each orbit is a separate Cesium polyline, i.e. a separate
+  draw call, so the frame rate drops above about 500 on the map and 1,000 on the globe.
+  These choices are remembered in the browser.
+
+  **Sensor reach** (*Open sensor reach*) is a separate view of what the sensor can cover:
+  the orbits of every object within its reach, all at once, one revolution each. Opening it
+  stops the clock; the catalogue is then scanned on the CPU workers over the next 24 hours
+  or 7 days in 60 s steps, and the orbits are computed on the GPU (a progress bar replaces
+  the time bar meanwhile). *Within reach* means *Could see* (passes through the FOR, geometry
+  only), *Could detect* (the full detection model below, so only dark epochs count) or
+  *Detected* (detected by the coverage simulation so far). Orbits and dots within reach are
+  green; *Only objects within reach* (on by default) hides the rest, otherwise they are
+  grey. With thousands of overlapping orbits a low line opacity (8 % by default) keeps
+  their density readable. The Objects filter applies, the counts are given per orbit regime,
+  and *Screenshot* saves the view with a matching title and legend. In the daylight season
+  *Could detect* finds nothing; the view then offers *Start at the next dark window*.
+  *Close* (or another tab) puts the clock back where it was and lets it run again if it
+  ran; the coverage simulation is held while the view is open. Measured on an Apple M3 Max
+  (1600 × 1000, the full catalogue of about 33,000 objects): a 24-hour scan takes about
+  7 s (about 20 s three months past the TLE epochs, where SGP4 is slower; 7 days takes
+  seven times as long); the globe draws at 60 fps; the map at 60 fps with about 10,000
+  orbits, 40 with 20,000 and 30 with every orbit. It needs WebGL 2.
 - **Country overflights.** Belgium by default; any country can be picked. Highlights the
   borders and a translucent column up to an altitude limit, and marks every object whose
   ground point is inside the borders (plus an optional margin) and below that limit, with
@@ -301,6 +327,9 @@ Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctio
                           and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
                           scenario overlays, background scans, frame capture, 3D/2D view
+lib/orbitLayer.ts         batched orbit renderer: every orbit in one draw call (sensor reach)
+lib/sensorReach.ts        sensor-reach scan (could see / could detect over a window)
+Components/ReachBar.tsx   bottom bar of the sensor-reach view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
 lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding) and GEO (ring, waterfall)
                           overlays: drawing, classification, camera
@@ -341,6 +370,19 @@ it when upgrading Cesium:
 
 Both are applied only if the internals they rely on are found; otherwise Cesium's own code
 runs unchanged.
+
+`lib/orbitLayer.ts` (sensor reach) draws through Cesium's low-level renderer (`DrawCommand`,
+`Buffer`, `VertexArray`, `ShaderProgram`), which is not public API, so also check it when
+upgrading. All orbits are one indexed `LINE_STRIP` with primitive restart. Three choices
+keep it fast:
+
+- **No depth test.** With Cesium's logarithmic depth every line fragment would write its
+  depth, which delayed the GPU propagation by about 50 ms per epoch. The fragment shader
+  hides what the Earth covers with an exact line-of-sight test against the ellipsoid instead.
+- **Only visible orbits are indexed.** Hidden orbits are left out of the index buffer
+  (rewritten from a copy in memory when the set changes), so they cost the GPU nothing.
+- **FXAA instead of multisampling** while the view is open: 4× MSAA brought the globe
+  from 60 to 23 frames per second with every orbit drawn.
 
 ## Country borders
 

@@ -66,6 +66,7 @@ export function Legend({
   mode,
   topCountries,
   sensorActive,
+  observedOnly = false,
   odEnabled,
   extra,
   wide,
@@ -75,6 +76,8 @@ export function Legend({
   mode: ColorMode;
   topCountries: string[];
   sensorActive: boolean;
+  /** Sensor scenario: objects not yet observed are hidden. */
+  observedOnly?: boolean;
   odEnabled: boolean;
   /** Scenario entries shown instead of the catalogue colouring. */
   extra?: LegendEntry[] | null;
@@ -85,7 +88,7 @@ export function Legend({
   if (scenario === "sensor" && sensorActive) {
     content = (
       <>
-        <Item color={rgbaToCss(UNOBSERVED)} label="Not yet observed" />
+        {!observedOnly && <Item color={rgbaToCss(UNOBSERVED)} label="Not yet observed" />}
         <Item color={rgbaToCss(DETECTED_NOW)} label="Detectable now" />
         {odEnabled ? <SigmaRamp /> : <Item color={rgbaToCss(OBSERVED)} label="Observed" />}
       </>

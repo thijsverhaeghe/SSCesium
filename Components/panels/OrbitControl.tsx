@@ -7,7 +7,7 @@ import { Segmented } from "../ui/controls";
 // and (where it makes sense) Filtered, plus its own set of objects.
 
 const SCENARIO_OPTION: Partial<Record<ScenarioId, { label: string; title: string }>> = {
-  sensor: { label: "Observed", title: "Most recently observed objects (up to 300)" },
+  sensor: { label: "Observed", title: "Most recently observed objects (how many: Sensor tab)" },
   country: { label: "Over the country", title: "Objects over the country right now" },
   reentry: { label: "Re-entry objects", title: "All objects in the re-entry list that are still in orbit" },
   conjunction: { label: "Primary and secondaries", title: "The objects of the conjunction" },

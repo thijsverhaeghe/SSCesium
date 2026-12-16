@@ -1,10 +1,177 @@
 import React from "react";
-import type { EllipsoidMode, EngineSnapshot, SensorDisplaySettings } from "@/lib/engine";
+import { MAX_OBSERVED_TRACKS, type EllipsoidMode, type EngineSnapshot, type OrbitMode, type SensorDisplaySettings, type TrackStyle } from "@/lib/engine";
 import { buildTelescopeModel } from "@/lib/photometry";
 import type { PointingMode, SensorConfig } from "@/lib/sensor";
+import { describeReach, type ReachCriterion, type ReachView } from "@/lib/sensorReach";
 import { fmtDeg, fmtDuration, fmtInt, fmtKm, fmtSigma, fmtUtc } from "@/lib/format";
 import { Button, Field, KeyValue, Note, Section, Segmented, Slider, Stat, Toggle } from "../ui/controls";
 import { SigmaRamp } from "../Legend";
+import { OrbitControl } from "./OrbitControl";
+
+/** Sensor reach: a screen of its own (clock stopped) with the orbits of the objects the sensor can detect. */
+export interface ReachProps {
+  on: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  view: ReachView;
+  onView: (v: Partial<ReachView>) => void;
+  /** The stopped time: the window starts here. */
+  startMs: number;
+  /** The scan behind the flags (not for "observed"). */
+  scan: { startMs: number; hours: number; stepS: number; epochs: number; darkEpochs: number; done: boolean } | null;
+  /** Objects that pass the filter, and those within reach: in total and per orbit regime. */
+  stats: { total: number; inReach: number; rows: { label: string; inReach: number; total: number }[] } | null;
+  /** Moves the stopped time (and the window) to the next dark window at the site. */
+  onJumpDark: () => void;
+}
+
+const REACH_WORDS: Record<ReachCriterion, string> = { for: "in the field of regard", model: "detectable", observed: "observed" };
+
+const pctText = (a: number, b: number) => (b ? `${((a / b) * 100).toFixed(a / b < 0.1 ? 1 : 0)}%` : "—");
+
+/** In the sensor view: what the reach screen is, and the way in. */
+function ReachEntry({ reach, snap }: { reach: ReachProps; snap: EngineSnapshot | null }) {
+  const supported = snap?.reach.supported ?? true;
+  return (
+    <Section title="Sensor reach">
+      <p className="ui-muted small">
+        A separate view of what this sensor can cover: the orbits of every object that passes over the site and can be
+        detected in the next 24 hours or 7 days, all at once. The clock stops while it is open; it is computed when it
+        opens (a few seconds).
+      </p>
+      <div className="ui-row">
+        <Button variant="primary" onClick={reach.onOpen} disabled={!supported || !snap}>
+          Open sensor reach
+        </Button>
+      </div>
+      {!supported && (
+        <Note tone="warn">
+          <p>Drawing every orbit at once needs WebGL 2, which this browser does not offer.</p>
+        </Note>
+      )}
+    </Section>
+  );
+}
+
+/** The reach screen's controls (in place of the sensor view's sections). */
+function ReachScreen({
+  reach,
+  cfg,
+  snap,
+  nextDarkMs,
+}: {
+  reach: ReachProps;
+  cfg: SensorConfig;
+  snap: EngineSnapshot | null;
+  nextDarkMs: number | null | undefined;
+}) {
+  const { view, scan, stats } = reach;
+  const building = snap?.reach.building ?? null;
+  const scanning = scan && !scan.done ? (snap?.scanning ?? 0) : null;
+  const windowText = (h: number) => (h >= 48 ? `${Math.round(h / 24)} days` : `${h} h`);
+  return (
+    <Section title="Sensor reach">
+      <p className="ui-muted small">
+        The orbits of the objects that pass the filter and are within the sensor&rsquo;s reach, one revolution each at{" "}
+        {fmtUtc(reach.startMs, false)}, when the clock stopped. On the globe they are drawn in the inertial frame, on the map as
+        ground tracks.
+      </p>
+      <div className="ui-row">
+        <Button onClick={reach.onClose}>Back to the sensor view</Button>
+      </div>
+      <Field label="Within reach">
+        <Segmented<ReachCriterion>
+          value={view.criterion}
+          onChange={(criterion) => reach.onView({ criterion })}
+          options={[
+            { value: "for", label: "Could see", title: "Passes through the field of regard (geometry only, any time of day)" },
+            { value: "model", label: "Could detect", title: "Detected by the full model: darkness, sunlit, brightness" },
+            { value: "observed", label: "Detected", title: "Detected by the coverage simulation up to now" },
+          ]}
+        />
+      </Field>
+      {view.criterion !== "observed" && (
+        <Field label="Window">
+          <Segmented<number>
+            value={view.hours}
+            onChange={(hours) => reach.onView({ hours })}
+            options={[
+              { value: 24, label: "24 hours" },
+              { value: 168, label: "7 days" },
+            ]}
+          />
+        </Field>
+      )}
+      <Toggle
+        label="Only objects within reach"
+        hint="Hide the orbits and dots of the other objects (grey when shown)"
+        checked={view.onlyReachable}
+        onChange={(onlyReachable) => reach.onView({ onlyReachable })}
+      />
+      <Slider
+        label="Line opacity"
+        value={view.opacity}
+        min={0.01}
+        max={1}
+        step={0.01}
+        format={(v) => `${Math.round(v * 100)}%`}
+        onChange={(opacity) => reach.onView({ opacity })}
+      />
+      {stats && (
+        <>
+          <div className="ui-stats">
+            <Stat
+              label={`${REACH_WORDS[view.criterion]} · ${pctText(stats.inReach, stats.total)}`}
+              value={fmtInt(stats.inReach)}
+              tone={stats.inReach ? "good" : undefined}
+            />
+            <Stat label="objects (filter)" value={fmtInt(stats.total)} />
+          </div>
+          <KeyValue
+            rows={stats.rows
+              .filter((r) => r.total > 0)
+              .map((r) => [r.label, `${fmtInt(r.inReach)} of ${fmtInt(r.total)} · ${pctText(r.inReach, r.total)}`])}
+          />
+        </>
+      )}
+      <p className="ui-muted small">
+        {building !== null ? `Computing the orbits… ${Math.round(building * 100)}%. ` : ""}
+        {scanning !== null
+          ? `Scanning the ${windowText(view.hours)} window… ${Math.round(scanning * 100)}% (objects appear as they are found). `
+          : scan
+            ? `Window ${fmtUtc(scan.startMs, false)} + ${windowText(scan.hours)}, every ${scan.stepS} s. `
+            : ""}
+        {describeReach(cfg, view.criterion)}
+      </p>
+      {view.criterion === "model" && scan && scan.darkEpochs === 0 && (
+        <Note tone="warn">
+          <p>
+            The Sun stays above the {cfg.maxSunElevationDeg}° limit at the site for the whole window, so nothing is detectable.
+            {typeof nextDarkMs === "number" ? ` The next dark window starts ${fmtUtc(nextDarkMs, false)}.` : ""} Choose &ldquo;Could
+            see&rdquo; for the geometry alone, or the darkness limit in the sensor view&rsquo;s Detection model.
+          </p>
+          <div className="ui-row">
+            <Button variant="primary" onClick={reach.onJumpDark} disabled={typeof nextDarkMs !== "number"}>
+              Start at the next dark window
+            </Button>
+          </div>
+        </Note>
+      )}
+      {view.criterion === "model" && scan && scan.darkEpochs > 0 && scan.darkEpochs < scan.epochs && (
+        <p className="ui-muted small">The site is dark enough for {pctText(scan.darkEpochs, scan.epochs)} of the window.</p>
+      )}
+      {view.criterion === "observed" && !snap?.sensor.observed && (
+        <p className="ui-muted small">
+          The coverage simulation has detected nothing yet: run it in the sensor view, then open this view again.
+        </p>
+      )}
+      <p className="ui-muted small">
+        The selected object keeps its own orbit. Edges are smoothed by FXAA instead of multisampling here, which would cost
+        most of the frame rate with this many lines.
+      </p>
+    </Section>
+  );
+}
 
 export function SensorPanel({
   cfg,
@@ -20,6 +187,9 @@ export function SensorPanel({
   onReset,
   onJumpDark,
   onViewSensor,
+  orbitMode,
+  onOrbitMode,
+  reach,
 }: {
   cfg: SensorConfig;
   onCfg: (c: SensorConfig) => void;
@@ -34,6 +204,9 @@ export function SensorPanel({
   onReset: () => void;
   onJumpDark: () => void;
   onViewSensor: () => void;
+  orbitMode: OrbitMode;
+  onOrbitMode: (m: OrbitMode) => void;
+  reach: ReachProps;
 }) {
   const tel = React.useMemo(() => buildTelescopeModel(cfg.telescope), [cfg.telescope]);
   const site = cfg.site;
@@ -57,41 +230,54 @@ export function SensorPanel({
   const setTel = (patch: Partial<SensorConfig["telescope"]>) => onCfg({ ...cfg, telescope: { ...cfg.telescope, ...patch } });
   const pct = snap && snap.objects ? ((s?.observed ?? 0) / snap.objects) * 100 : 0;
 
+  const card = (
+    <div className="sensor-card">
+      <div className="sensor-card__title">
+        <span className="sensor-card__badge">{site.stationNumber}</span>
+        <div>
+          <strong>
+            {site.abbreviation} · {site.name}
+          </strong>
+          <small>
+            {site.operator} · {site.phenomenology} · PlaneWave Delta Rho 500
+          </small>
+        </div>
+        <button type="button" className="ui-link" onClick={onViewSensor}>
+          view
+        </button>
+      </div>
+      <div className="sensor-card__grid">
+        <span>Lat</span>
+        <b>{site.latDeg.toFixed(3)}°</b>
+        <span>Lon</span>
+        <b>{site.lonDeg.toFixed(3)}°</b>
+        <span>Elev.</span>
+        <b>{fmtInt(site.elevationM)} m</b>
+        <span>Range</span>
+        <b>
+          {fmtInt(site.minRangeKm)}–{fmtInt(site.maxRangeKm)} km
+        </b>
+      </div>
+      <div className={`sensor-card__sun ${s?.siteDark ? "is-dark" : "is-bright"}`}>
+        <span className="ui-dot" />
+        Sun at site {fmtDeg(sunEl)} · {condition}
+        {s?.siteDark ? " · observing" : darkRequired ? " · too bright" : ""}
+      </div>
+    </div>
+  );
+
+  // The reach screen replaces the sensor view's sections (its clock is stopped).
+  if (reach.on)
+    return (
+      <>
+        {card}
+        <ReachScreen reach={reach} cfg={cfg} snap={snap} nextDarkMs={nextDarkMs} />
+      </>
+    );
+
   return (
     <>
-      <div className="sensor-card">
-        <div className="sensor-card__title">
-          <span className="sensor-card__badge">{site.stationNumber}</span>
-          <div>
-            <strong>
-              {site.abbreviation} · {site.name}
-            </strong>
-            <small>
-              {site.operator} · {site.phenomenology} · PlaneWave Delta Rho 500
-            </small>
-          </div>
-          <button type="button" className="ui-link" onClick={onViewSensor}>
-            view
-          </button>
-        </div>
-        <div className="sensor-card__grid">
-          <span>Lat</span>
-          <b>{site.latDeg.toFixed(3)}°</b>
-          <span>Lon</span>
-          <b>{site.lonDeg.toFixed(3)}°</b>
-          <span>Elev.</span>
-          <b>{fmtInt(site.elevationM)} m</b>
-          <span>Range</span>
-          <b>
-            {fmtInt(site.minRangeKm)}–{fmtInt(site.maxRangeKm)} km
-          </b>
-        </div>
-        <div className={`sensor-card__sun ${s?.siteDark ? "is-dark" : "is-bright"}`}>
-          <span className="ui-dot" />
-          Sun at site {fmtDeg(sunEl)} · {condition}
-          {s?.siteDark ? " · observing" : darkRequired ? " · too bright" : ""}
-        </div>
-      </div>
+      {card}
 
       {!s?.siteDark && darkRequired && (
         <Note tone="warn">
@@ -159,6 +345,54 @@ export function SensorPanel({
           format={(v) => `every ${v} s`}
           onChange={(cadenceS) => set({ cadenceS })}
         />
+      </Section>
+
+      <ReachEntry reach={reach} snap={snap} />
+
+      <Section title="Display">
+        <Toggle
+          label="Only observed objects"
+          hint="Hide the objects the sensor has not detected yet"
+          checked={view.observedOnly}
+          onChange={(observedOnly) => onView({ observedOnly })}
+        />
+        {view.observedOnly && !s?.observed && (
+          <p className="ui-muted small">Nothing observed yet: objects appear as the coverage simulation detects them.</p>
+        )}
+        <Field label="Orbits">
+          <OrbitControl scenario="sensor" value={orbitMode} onChange={onOrbitMode} />
+        </Field>
+        {orbitMode === "scenario" && (
+          <>
+            <Field label="Observed orbits">
+              <Segmented<TrackStyle>
+                value={view.trackStyle}
+                onChange={(trackStyle) => onView({ trackStyle })}
+                options={[
+                  { value: "orbit", label: "Full orbit", title: "One revolution around the current time" },
+                  { value: "trail", label: "From detection", title: "Traced from the first detection onwards" },
+                ]}
+              />
+            </Field>
+            <Slider
+              label="Orbits drawn"
+              value={Math.min(view.maxTracks, MAX_OBSERVED_TRACKS)}
+              min={50}
+              max={MAX_OBSERVED_TRACKS}
+              log
+              format={(v) => `${fmtInt(v)} most recently observed`}
+              onChange={(maxTracks) => onView({ maxTracks })}
+            />
+          </>
+        )}
+        <p className="ui-muted small">
+          {orbitMode === "scenario" && view.trackStyle === "trail"
+            ? "Each track starts where the sensor first detected the object and grows with the clock, brightest at the object. After one revolution it shows the last revolution. "
+            : ""}
+          &ldquo;Observed&rdquo; draws the orbits of the most recently observed objects that pass the filter. Each orbit is a separate line
+          to draw, so above about 1,000 the frame rate drops. On the globe orbits are in the inertial frame, on the map they are
+          ground tracks.
+        </p>
       </Section>
 
       <Section title="Field of regard">

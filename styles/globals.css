@@ -2066,6 +2066,43 @@ a.ui-btn {
   gap: 6px;
   color: var(--muted);
 }
+.reach-bar {
+  gap: 4px;
+}
+.reach-bar__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  min-height: 30px;
+  font-size: 12.5px;
+}
+.reach-bar__title {
+  color: #3ddc84;
+  font-weight: 600;
+}
+.reach-bar__what {
+  color: var(--text);
+}
+.reach-bar__status {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.reach-bar__spacer {
+  flex: 1;
+}
+.reach-bar__progress {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+.reach-bar__progress > div {
+  height: 100%;
+  background: #3ddc84;
+  transition: width 0.25s linear;
+}
 
 .banner {
   position: fixed;

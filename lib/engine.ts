@@ -30,6 +30,7 @@ import type { BackendPreference, Propagator } from "./propagator";
 import type { OverlayFrame, ScenarioId, ScenarioOverlay } from "./scenarios/types";
 import { SensorConfig, SensorSimulation } from "./sensor";
 import { installFast2dPointProjection, keepPointBuffersStreaming } from "./cesiumPerf";
+import { FROZEN_EXTRA_REV, LIVE_EXTRA_REV, OrbitBuild, OrbitLayer } from "./orbitLayer";
 
 /** "scenario": the scenario's own set (observed objects, objects over the country, re-entry objects). */
 export type OrbitMode = "none" | "selected" | "filtered" | "scenario";
@@ -50,6 +51,9 @@ export interface DisplaySettings {
   mapBrightness: number;
 }
 
+/** Orbit tracks of the observed objects: the whole revolution, or a trail that starts at the first detection. */
+export type TrackStyle = "orbit" | "trail";
+
 export interface SensorDisplaySettings {
   showFor: boolean;
   forRangeKm: number;
@@ -57,7 +61,34 @@ export interface SensorDisplaySettings {
   ellipsoidMode: EllipsoidMode;
   ellipsoidScale: number;
   ellipsoidSigma: number;
+  /** Hide the objects the sensor has not detected (Sensor scenario only). */
+  observedOnly: boolean;
+  trackStyle: TrackStyle;
+  /** Most recently observed objects whose orbits are drawn. */
+  maxTracks: number;
 }
+
+/**
+ * Sensor reach (Sensor scenario, a screen of its own with the clock stopped): the orbits of
+ * every object that passes the filter, in one batched draw call, and the dots, coloured by
+ * whether the sensor can detect the object.
+ */
+export interface ReachDisplay {
+  enabled: boolean;
+  /** Per object: 1 = within the sensor's reach. null: not classified (every orbit neutral). */
+  flags: Uint8Array | null;
+  /** The flags change in place (a scan in progress, or the live observed flags): recoloured twice a second. */
+  live: boolean;
+  /** Hide the orbits (and dots) of the objects out of reach. */
+  onlyReachable: boolean;
+  /** Line opacity of the orbits within reach (0..1). */
+  opacity: number;
+}
+
+export const REACH_IN_HEX = "#3ddc84";
+export const REACH_OUT_HEX = "#8b98ab";
+/** Opacity of the out-of-reach orbits, relative to the ones within reach. */
+export const REACH_OUT_ALPHA = 0.45;
 
 export interface SelectedDetails {
   index: number;
@@ -106,9 +137,16 @@ export interface EngineSnapshot {
     medianSigmaKm: number;
   };
   selected: SelectedDetails | null;
+  reach: {
+    supported: boolean; // needs WebGL 2
+    shown: boolean;
+    building: number | null; // progress 0..1 of a geometry build, null when idle
+    drawn: number; // objects with an orbit in the current geometry
+  };
 }
 
 const MAX_ORBITS = 300;
+const REACH_BUILD_BUDGET_MS = 10; // propagation passes for the sensor-reach orbits, per frame
 /** Name labels for the user's own objects ("My objects" in the Objects tab). */
 const MAX_TAGGED = 150;
 export const TAG_HEX = "#ffd166";
@@ -116,8 +154,37 @@ const MIN_ZOOM_M = 150_000;
 const MAX_ELLIPSOIDS = 100;
 const ORBIT_SAMPLES = 180;
 const MAX_EPOCHS_PER_BATCH = 8; // sensor epochs propagated per loop iteration
+// Orbits of the observed objects (Sensor scenario), in both styles. The geometry of a
+// track covers a window of samples around the clock; the shader clips it to the part on
+// show (one revolution centred on now, or from the first detection to now), so it follows
+// the clock every frame without new geometry. Tracks are added and removed one by one as
+// the set of observed objects changes.
+const TRACK_SAMPLES_PER_REV = 120;
+const TRACK_LEAD = 0.5; // revolutions sampled beyond the part on show
+const TRACK_SHARDS = 64; // a polyline collection re-uploads all its lines when one changes length
+const TRACK_BUILD_BUDGET_MS = 6; // CPU propagation for new track geometry, per frame
+/**
+ * Most observed orbits drawn (slider in the Sensor tab). Each is a Cesium polyline with
+ * its own clip range, i.e. its own draw call: beyond about 1,000 the frame rate drops.
+ */
+export const MAX_OBSERVED_TRACKS = 1000;
+const TRACK_SHADER = `
+uniform vec4 trackColor;
+uniform vec2 trackRange;
+uniform float trackFade;
+czm_material czm_getMaterial(czm_materialInput materialInput) {
+  czm_material material = czm_getDefaultMaterial(materialInput);
+  float s = materialInput.st.s;
+  if (s < trackRange.x || s > trackRange.y) discard;
+  // Trails (trackFade < 1): brightest at the object, fainter towards the first detection.
+  float f = trackRange.y > trackRange.x ? (s - trackRange.x) / (trackRange.y - trackRange.x) : 1.0;
+  material.diffuse = trackColor.rgb;
+  material.alpha = trackColor.a * mix(trackFade, 1.0, f);
+  return material;
+}`;
 const MAX_LAG_MS = 10 * 60 * 1000; // beyond this, skip ahead (gap)
 const SIGMA_CHUNK = 4000; // objects re-coloured by uncertainty per frame
+const PICK_BEHIND = 6; // objects looked through to find a dot behind something else
 
 const ALT_RINGS: { km: number; label: string }[] = [
   { km: 550, label: "550 km" },
@@ -131,6 +198,8 @@ const C_SELECT = Cesium.Color.fromCssColorString("#7df9ff");
 const KEY_UNOBSERVED = pack(UNOBSERVED);
 const KEY_OBSERVED = pack(OBSERVED);
 const KEY_DETECTED = pack(DETECTED_NOW);
+const KEY_REACH_IN = pack(hexToRgba(REACH_IN_HEX, 0.95));
+const KEY_REACH_OUT = pack(hexToRgba(REACH_OUT_HEX, 0.7));
 
 interface ScanJob {
   times: number[];
@@ -140,6 +209,53 @@ interface ScanJob {
   resolve: () => void;
   reject: (e: unknown) => void;
   cancelled: boolean;
+  /** Propagated on the CPU worker pool by pumpPoolScan, not in the display loop. */
+  pool: boolean;
+}
+
+const POOL_SCAN_BATCH = 8; // epochs per request to the worker pool (the next batch is computed meanwhile)
+const POOL_SCAN_EVAL_MS = 6; // main-thread evaluation of pool scan epochs, per frame
+
+/** Orbit track of one observed object (see TRACK_SHADER). */
+interface ObservedTrack {
+  shard: Cesium.PolylineCollection;
+  line: Cesium.Polyline | null; // null until it has geometry
+  material: Cesium.Material | null;
+  first: number; // first detection, ms
+  span: number; // one revolution (at most 2 days), ms
+  perRev: number; // samples per revolution (more for eccentric orbits, which are fast near perigee)
+  a: number; // time of the first sample, ms
+  step: number; // ms between samples
+  idx: Float64Array; // vertex index (as Cesium counts them) of each sample
+  cut: Float64Array; // 2D: where segment k crosses the antimeridian (0..1), NaN if it does not
+  last: number; // highest vertex index: texture coordinate s = index / last
+  flat: boolean; // built for the 2D map
+  ends: boolean; // propagation fails inside the window (decay): the track ends there
+  failed: boolean; // no geometry at all: not retried until the set changes
+}
+
+/**
+ * Vertex index of each sample as Cesium numbers a polyline's vertices (its texture
+ * coordinate s is index / (count - 1)). On the 2D map Cesium splits a line where it
+ * crosses the antimeridian (x < 0, y = 0) and inserts two vertices there.
+ */
+function trackIndices(pos: Cesium.Cartesian3[], flat: boolean) {
+  const n = pos.length;
+  const idx = new Float64Array(n);
+  const cut = new Float64Array(n).fill(NaN);
+  let extra = 0;
+  for (let k = 0; k < n; k++) {
+    idx[k] = k + extra;
+    if (flat && k + 1 < n) {
+      const p = pos[k];
+      const q = pos[k + 1];
+      if ((p.x < 0 || q.x < 0) && (p.y < 0) !== (q.y < 0)) {
+        cut[k] = p.y / (p.y - q.y);
+        extra += 2;
+      }
+    }
+  }
+  return { idx, cut, last: Math.max(1, idx[n - 1]) };
 }
 
 export interface EngineOptions {
@@ -205,6 +321,9 @@ export class SceneEngine {
     ellipsoidMode: "selected",
     ellipsoidScale: 50,
     ellipsoidSigma: 3,
+    observedOnly: false,
+    trackStyle: "orbit",
+    maxTracks: 300,
   };
 
   // Sensor loop
@@ -236,6 +355,17 @@ export class SceneEngine {
   private orbitTimeMs = 0;
   private orbitTimeWall = 0;
   private orbitsDirty = true;
+  private trackShards: Cesium.PolylineCollection[] = [];
+  private tracks = new Map<number, ObservedTrack>();
+  private tracksDirty = true;
+  private trackIdsWall = 0;
+  private orbitLayer: OrbitLayer;
+  private orbitBuild: OrbitBuild | null = null;
+  private reach: ReachDisplay = { enabled: false, flags: null, live: false, onlyReachable: false, opacity: 0.25 };
+  private reachRgba = new Uint8Array(0);
+  private reachColorsDirty = true;
+  private reachColorsWall = 0;
+  private savedAntialiasing: { msaa: number; fxaa: boolean } | null = null;
   private ellipsoids: Cesium.Primitive[] = [];
   private ellipsoidIds: number[] = [];
   private ellipsoidListTime = 0;
@@ -297,6 +427,10 @@ export class SceneEngine {
     const { viewer } = this;
     const scene = viewer.scene;
     scene.globe.enableLighting = true;
+    // skyBox: false (the star background is set by applySky) also stops Cesium
+    // from creating the Sun and Moon, so add them here. Cesium hides both in the 2D map.
+    scene.sun = new Cesium.Sun();
+    scene.moon = new Cesium.Moon();
     scene.fog.enabled = false;
     scene.screenSpaceCameraController.minimumZoomDistance = MIN_ZOOM_M;
     scene.screenSpaceCameraController.maximumZoomDistance = 5e8;
@@ -307,12 +441,15 @@ export class SceneEngine {
     viewer.cesiumWidget.screenSpaceEventHandler.removeInputAction(Cesium.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
     this.applySky();
 
+    // Below the dots: drawn first, so that the dots cover the lines.
+    this.orbitLayer = scene.primitives.add(new OrbitLayer(scene));
     this.points = scene.primitives.add(
       new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE_AND_TRANSLUCENT })
     );
     keepPointBuffersStreaming(this.points);
     installFast2dPointProjection();
     this.orbits = scene.primitives.add(new Cesium.PolylineCollection());
+    for (let k = 0; k < TRACK_SHARDS; k++) this.trackShards.push(scene.primitives.add(new Cesium.PolylineCollection()));
     this.forLines = scene.primitives.add(new Cesium.PolylineCollection());
     this.forLabels = scene.primitives.add(new Cesium.LabelCollection());
     this.selPoints = scene.primitives.add(new Cesium.PointPrimitiveCollection());
@@ -386,6 +523,9 @@ export class SceneEngine {
     this.filterMask = new Uint8Array(n).fill(1);
     this.filtered = Array.from({ length: n }, (_, i) => i);
     this.setTagged([]); // indices of the previous catalogue
+    this.clearTracks();
+    this.dropReachGeometry();
+    this.reachColorsDirty = true;
     this.valid = new Uint8Array(n);
     this.shown = new Uint8Array(n);
     this.shownCount = 0;
@@ -426,6 +566,8 @@ export class SceneEngine {
     this.updateTags();
     this.followOnMap();
     this.updateOrbits();
+    this.updateTracks();
+    this.updateReach();
     this.updateEllipsoids();
     if (pv && this.overlay?.update) {
       this.overlay.update(this.overlayFrame(pv, this.positionsChangedForOverlay));
@@ -502,8 +644,9 @@ export class SceneEngine {
           // Running backwards, the sensor does not sample (observations only accumulate forwards).
           const backwards = this.viewer.clock.multiplier < 0 && this.viewer.clock.shouldAnimate;
           if (backwards && this.sensorRunning) this.nextObsMs = now;
-          const epochs = this.sensorRunning && this.sensor && !backwards ? this.dueSensorEpochs(now) : [];
-          const scan = this.scan;
+          // The reach screen holds the simulation: its clock stands still or jumps to a dark window and back.
+          const epochs = this.sensorRunning && this.sensor && !backwards && !this.reachShown ? this.dueSensorEpochs(now) : [];
+          const scan = this.scan && !this.scan.pool ? this.scan : null;
           let scanTimes: number[] = [];
           if (scan) {
             const perEpoch = Math.max(1, this.propMs || 4);
@@ -524,6 +667,7 @@ export class SceneEngine {
               this.propMs = this.propMs ? this.propMs * 0.9 + prop.lastDurationMs * 0.1 : prop.lastDurationMs;
             }
           }
+          await this.stepOrbitBuild(prop);
         } catch (e) {
           console.error("Propagation failed", e);
           await new Promise((r) => setTimeout(r, 500));
@@ -532,6 +676,24 @@ export class SceneEngine {
         }
       }
       await this.nextFrame();
+    }
+  }
+
+  /** A few propagation passes of the sensor-reach orbit geometry (all objects at once per pass). */
+  private async stepOrbitBuild(prop: Propagator) {
+    const build = this.orbitBuild;
+    if (!build || build.cancelled) return;
+    const start = performance.now();
+    do {
+      const k = build.next;
+      const pv = await prop.propagateTimes(build.times(k));
+      if (build.cancelled || this.destroyed || prop !== this.prop) return;
+      build.ingest(k, pv);
+      build.next++;
+    } while (build.next < build.passes && performance.now() - start < REACH_BUILD_BUDGET_MS);
+    if (build.next >= build.passes && this.orbitBuild === build) {
+      this.orbitLayer.finishBuild(build);
+      this.orbitBuild = null;
     }
   }
 
@@ -555,16 +717,19 @@ export class SceneEngine {
   /**
    * Propagates the whole catalogue to each of `times` in the background (a few
    * epochs per frame) and calls `evaluate` with the states. One scan at a time.
+   * `preferPool`: on the CPU worker pool when there is one (see pumpPoolScan).
    */
-  runScan(times: number[], evaluate: (t: number, pv: Float32Array) => void, onProgress?: (f: number) => void) {
+  runScan(times: number[], evaluate: (t: number, pv: Float32Array) => void, onProgress?: (f: number) => void, preferPool = false) {
     this.cancelScan();
     let job: ScanJob;
     const promise = new Promise<void>((resolve, reject) => {
-      job = { times, next: 0, evaluate, onProgress, resolve, reject, cancelled: false };
+      job = { times, next: 0, evaluate, onProgress, resolve, reject, cancelled: false, pool: preferPool && !!this.prop?.cpuThreads };
       this.scan = job;
       if (!times.length) {
         this.scan = null;
         resolve();
+      } else if (job.pool) {
+        void this.pumpPoolScan(job);
       }
     });
     return {
@@ -577,6 +742,70 @@ export class SceneEngine {
         }
       },
     };
+  }
+
+  /**
+   * A scan on the CPU worker pool: SGP4 runs in the workers (the next batch while this one
+   * is evaluated) and the evaluation on the main thread takes a few ms per frame. Long
+   * scans propagate several times faster this way than on the GPU while it draws
+   * thousands of orbits, and the display epochs keep the GPU to themselves.
+   */
+  private async pumpPoolScan(job: ScanJob) {
+    const prop = this.prop;
+    const live = () => !job.cancelled && this.scan === job && !this.destroyed && prop === this.prop;
+    const fail = (e: unknown) => {
+      if (this.scan === job) this.scan = null;
+      job.reject(e);
+    };
+    const request = (from: number) => {
+      const times = job.times.slice(from, from + POOL_SCAN_BATCH);
+      return { times, outs: prop ? prop.propagateOnPool(times) : Promise.resolve(null) };
+    };
+    let cur = request(0);
+    let next = 0;
+    while (live()) {
+      let outs: Float32Array[] | null;
+      try {
+        outs = await cur.outs;
+      } catch (e) {
+        if (live()) fail(e);
+        return;
+      }
+      if (!live()) return;
+      if (!outs) {
+        job.pool = false; // no pool after all: the display loop takes the scan over
+        return;
+      }
+      const times = cur.times;
+      next += times.length;
+      const ahead = next < job.times.length ? request(next) : null;
+      let j = 0;
+      while (j < times.length) {
+        const start = performance.now();
+        try {
+          while (j < times.length && performance.now() - start < POOL_SCAN_EVAL_MS) {
+            job.evaluate(times[j], outs[j]);
+            j++;
+          }
+        } catch (e) {
+          fail(e);
+          return;
+        }
+        job.next = next - times.length + j;
+        job.onProgress?.(job.next / job.times.length);
+        if (j < times.length) {
+          await this.nextFrame();
+          if (!live()) return;
+        }
+      }
+      if (job.next >= job.times.length || !ahead) {
+        this.scan = null;
+        job.resolve();
+        return;
+      }
+      await this.nextFrame();
+      cur = ahead;
+    }
   }
 
   cancelScan() {
@@ -608,8 +837,9 @@ export class SceneEngine {
     const cadence = Math.max(1, sensor.config.cadenceS) * 1000;
     for (let k = 0; k < epochs.length; k++) {
       for (const i of sensor.detectedList) this.dirtyColors.push(i);
-      sensor.evaluate(epochs[k], outs[k]);
+      const r = sensor.evaluate(epochs[k], outs[k]);
       for (const i of sensor.detectedList) this.dirtyColors.push(i);
+      if (r.newlyObserved && this.sensorDisplay.observedOnly) this.positionsDirty = !!this.displayPV;
       this.nextObsMs = epochs[k] + cadence;
       this.sampledMs += cadence;
       this.epochs++;
@@ -635,6 +865,7 @@ export class SceneEngine {
     const mm = flat ? this.identity : this.temeToFixed;
     this.points.modelMatrix = mm;
     this.orbits.modelMatrix = mm;
+    for (const shard of this.trackShards) shard.modelMatrix = mm;
     this.selPoints.modelMatrix = mm;
     this.selLabels.modelMatrix = mm;
     const c = this.rotC;
@@ -644,13 +875,15 @@ export class SceneEngine {
     const list = this.pointList;
     const vis = this.overlay?.visible?.bind(this.overlay);
     const force = this.overlay?.forceShow?.bind(this.overlay);
+    const observedOnly = this.observedOnlyMask();
     let shownCount = 0;
     for (let i = 0; i < this.n; i++) {
       const o = i * 6;
       const x = pv[o];
       const ok = x === x ? 1 : 0;
       this.valid[i] = ok;
-      const show = ok & (this.filterMask[i] | (force && force(i) ? 1 : 0)) & (vis && !vis(i) ? 0 : 1);
+      const show =
+        ok & (this.filterMask[i] | (force && force(i) ? 1 : 0)) & (vis && !vis(i) ? 0 : 1) & (observedOnly ? observedOnly[i] : 1);
       if (show) {
         const y = pv[o + 1];
         if (flat) {
@@ -679,9 +912,24 @@ export class SceneEngine {
     return this.sensorActive && this.scenario === "sensor";
   }
 
+  /** Sensor scenario: the objects on show (1) with "only observed objects", or in the reach screen with "only within reach". */
+  private observedOnlyMask(): Uint8Array | null {
+    if (this.reachShown) return this.reach.onlyReachable ? this.reachFlags() : null;
+    return this.scenario === "sensor" && this.sensorDisplay.observedOnly && this.sensor ? this.sensor.observed : null;
+  }
+
+  private reachFlags(): Uint8Array | null {
+    const f = this.reach.flags;
+    return f && f.length === this.n ? f : null;
+  }
+
   private colorFor(i: number): number {
     const o = this.overlay?.color?.(i);
     if (o) return o;
+    if (this.reachShown) {
+      const f = this.reachFlags();
+      return f && f[i] ? KEY_REACH_IN : KEY_REACH_OUT;
+    }
     if (this.sensorShown && this.sensor) {
       if (this.sensor.detectedNow[i]) return KEY_DETECTED;
       if (this.sensor.observed[i]) return this.sensor.odEnabled && this.sigmaKey[i] ? this.sigmaKey[i] : KEY_OBSERVED;
@@ -807,7 +1055,10 @@ export class SceneEngine {
       this.allColorsDirty = true;
     }
     if (next.dotSize !== undefined && next.dotSize !== prev.dotSize) this.allColorsDirty = true;
-    if (next.orbitMode !== undefined) this.orbitsDirty = true;
+    if (next.orbitMode !== undefined) {
+      this.orbitsDirty = true;
+      this.tracksDirty = true;
+    }
     if (next.lighting !== undefined) this.viewer.scene.globe.enableLighting = next.lighting;
     if (next.sky !== undefined) this.applySky();
     if (next.baseMap !== undefined || next.mapBrightness !== undefined) this.applyBaseMap();
@@ -846,6 +1097,8 @@ export class SceneEngine {
     this.filtered = indices;
     this.positionsDirty = !!this.displayPV;
     if (this.display.orbitMode === "filtered" || this.display.orbitMode === "scenario") this.orbitsDirty = true;
+    this.tracksDirty = true;
+    this.reachColorsDirty = true;
   }
 
   // -------------------------------------------------------------------------
@@ -865,6 +1118,8 @@ export class SceneEngine {
     this.allColorsDirty = true;
     this.ellipsoidListTime = 0;
     this.orbitsDirty = true;
+    this.tracksDirty = true;
+    this.reachColorsDirty = true;
     this.positionsDirty = !!this.displayPV;
   }
 
@@ -991,6 +1246,11 @@ export class SceneEngine {
       this.rebuildSensorOverlay();
     }
     if (next.ellipsoidMode !== undefined) this.ellipsoidListTime = 0;
+    if (next.observedOnly !== undefined) this.positionsDirty = !!this.displayPV;
+    if (next.trackStyle !== undefined || next.maxTracks !== undefined) {
+      this.orbitsDirty = true;
+      this.tracksDirty = true;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1063,6 +1323,9 @@ export class SceneEngine {
     this.sigmaKey.fill(0);
     this.allColorsDirty = true;
     this.ellipsoidListTime = 0;
+    this.positionsDirty = !!this.displayPV;
+    this.tracksDirty = true;
+    this.reachColorsDirty = true;
     if (this.display.orbitMode === "scenario") this.orbitsDirty = true;
   }
 
@@ -1329,19 +1592,16 @@ export class SceneEngine {
   }
 
   private orbitCandidates(): number[] {
+    // Sensor reach on show draws every orbit: only the selected one is highlighted.
+    if (this.reachShown) return this.display.orbitMode === "none" || this.selected === null ? [] : [this.selected];
     switch (this.display.orbitMode) {
       case "selected":
         return this.selected === null ? [] : [this.selected];
       case "filtered":
         return this.filtered.length <= MAX_ORBITS ? this.filtered : [];
-      case "scenario": {
-        if (this.overlay?.orbitCandidates) return this.overlay.orbitCandidates().slice(0, MAX_ORBITS);
-        const s = this.sensor;
-        if (!s || this.scenario !== "sensor") return [];
-        const ids = this.filtered.filter((i) => s.observed[i]);
-        ids.sort((a, b) => s.lastSeenMs[b] - s.lastSeenMs[a]);
-        return ids.slice(0, MAX_ORBITS);
-      }
+      case "scenario":
+        // The Sensor scenario's observed objects are drawn by updateTracks.
+        return this.overlay?.orbitCandidates ? this.overlay.orbitCandidates().slice(0, MAX_ORBITS) : [];
       default:
         return [];
     }
@@ -1356,9 +1616,7 @@ export class SceneEngine {
     const flat = this.viewMode === "2d";
     const age = Math.abs(this.displayMs - this.orbitTimeMs);
     const stale = flat ? age > 10 * 60e3 && performance.now() - this.orbitTimeWall > 300 : age > 3 * 3600e3;
-    const observedTick =
-      this.display.orbitMode === "scenario" && this.scenario === "sensor" && this.sensorRunning && performance.now() - this.orbitTimeWall > 3000;
-    if (!this.orbitsDirty && !stale && !observedTick) return;
+    if (!this.orbitsDirty && !stale) return;
     const ids = this.orbitCandidates();
     const same = ids.length === this.orbitIds.length && ids.every((v, k) => v === this.orbitIds[k]);
     this.orbitTimeWall = performance.now();
@@ -1403,6 +1661,314 @@ export class SceneEngine {
       this.orbits.add({ positions, width: (isSel ? 2 : 1) * (flat ? 1.25 : 1), material: Cesium.Material.fromType("Color", { color: c }) });
     }
   }
+  /** Observed objects that pass the filter, most recently seen first (at most maxTracks). */
+  private observedTrackIds(): number[] {
+    const s = this.sensor;
+    if (!s || this.scenario !== "sensor") return [];
+    const ids = this.filtered.filter((i) => s.observed[i]);
+    // Many objects share the latest detection epoch: among those, keep the ones already
+    // drawn, so that the set does not reshuffle (and rebuild) every epoch.
+    const drawn = this.tracks;
+    ids.sort((a, b) => s.lastSeenMs[b] - s.lastSeenMs[a] || (drawn.has(b) ? 1 : 0) - (drawn.has(a) ? 1 : 0));
+    return ids.slice(0, this.sensorDisplay.maxTracks);
+  }
+
+  private get tracksWanted(): boolean {
+    return this.scenario === "sensor" && this.display.orbitMode === "scenario" && !this.reachShown;
+  }
+
+  // -------------------------------------------------------------------------
+  // Sensor reach: every orbit, coloured by whether the sensor can detect the object
+
+  /** Sensor reach is on and can be drawn (Sensor scenario, WebGL 2). */
+  private get reachShown(): boolean {
+    return this.reach.enabled && this.scenario === "sensor" && this.orbitLayer.supported;
+  }
+
+  setReach(next: Partial<ReachDisplay>) {
+    const prev = this.reach;
+    this.reach = { ...prev, ...next };
+    this.reachColorsDirty = true;
+    if (next.enabled !== undefined && next.enabled !== prev.enabled) {
+      this.orbitsDirty = true;
+      this.tracksDirty = true;
+    }
+    // The dots take the reach colours (and mask) in the reach screen.
+    const r = this.reach;
+    if (r.enabled !== prev.enabled || r.flags !== prev.flags || r.onlyReachable !== prev.onlyReachable || r.live) this.reachDotsChanged();
+  }
+
+  private reachDotsChanged() {
+    this.allColorsDirty = true;
+    if (this.displayPV) this.positionsDirty = true;
+  }
+
+  private dropReachGeometry() {
+    this.orbitBuild?.dispose();
+    this.orbitBuild = null;
+    this.orbitLayer.clear();
+  }
+
+  /**
+   * Multisampling multiplies the cost of tens of thousands of GL lines (measured: 60 fps
+   * without, 23 with 4x MSAA, 45 with 2x): while the sensor-reach orbits are on show the
+   * scene uses FXAA instead, which costs about the same with or without them.
+   */
+  private setLineFriendlyAntialiasing(on: boolean) {
+    const scene = this.viewer.scene;
+    const fxaa = scene.postProcessStages.fxaa;
+    if (on && !this.savedAntialiasing) {
+      this.savedAntialiasing = { msaa: scene.msaaSamples, fxaa: fxaa.enabled };
+      scene.msaaSamples = 1;
+      fxaa.enabled = true;
+    } else if (!on && this.savedAntialiasing) {
+      scene.msaaSamples = this.savedAntialiasing.msaa;
+      fxaa.enabled = this.savedAntialiasing.fxaa;
+      this.savedAntialiasing = null;
+    }
+  }
+
+  private updateReach() {
+    const layer = this.orbitLayer;
+    if (!this.reachShown || !this.displayPV || !this.n) {
+      layer.show = false;
+      this.setLineFriendlyAntialiasing(false);
+      if (this.orbitBuild || layer.state) this.dropReachGeometry();
+      return;
+    }
+    const flat = this.viewMode === "2d";
+    const now = this.displayMs;
+    if (layer.state && (layer.state.flat !== flat || layer.state.n !== this.n)) layer.clear();
+    const build = this.orbitBuild;
+    if (build && (build.flat !== flat || build.n !== this.n || !build.covers(now))) {
+      build.dispose();
+      this.orbitBuild = null;
+    }
+    // A new geometry when there is none, or when the clock leaves the fresh part of the
+    // current one (the current one is drawn until the new one is ready). With the clock
+    // stopped (the reach screen), one revolution and a small margin.
+    const st = layer.state;
+    if (!this.orbitBuild && (!st || now < st.freshFrom || now > st.freshUntil)) {
+      const clock = this.viewer.clock;
+      const stopped = !clock.shouldAnimate || clock.multiplier === 0;
+      const ahead = stopped ? 0.5 : clock.multiplier > 0 ? 1 : 0;
+      const extraRev = stopped ? FROZEN_EXTRA_REV : LIVE_EXTRA_REV;
+      this.orbitBuild = layer.startBuild(this.objects, now, { ahead, extraRev }, flat, gmst(now), Cesium.Ellipsoid.WGS84);
+    }
+    const wall = performance.now();
+    if (this.reachColorsDirty || (this.reach.live && wall - this.reachColorsWall > 500)) {
+      if (!this.reachColorsDirty) this.reachDotsChanged(); // flags filled in place
+      this.reachColorsDirty = false;
+      this.reachColorsWall = wall;
+      this.applyReachColors();
+    }
+    layer.nowMs = now;
+    layer.modelMatrix = flat ? this.identity : this.temeToFixed;
+    layer.show = true;
+    this.setLineFriendlyAntialiasing(!!layer.state);
+  }
+
+  /** Colour of each orbit: within reach, out of reach (or hidden), hidden when filtered out. */
+  private applyReachColors() {
+    const n = this.n;
+    if (this.reachRgba.length !== n * 4) this.reachRgba = new Uint8Array(n * 4);
+    const out = this.reachRgba;
+    const r = this.reach;
+    const flags = r.flags && r.flags.length === n ? r.flags : null;
+    const inC = hexToRgba(REACH_IN_HEX);
+    const outC = hexToRgba(REACH_OUT_HEX);
+    const a = Math.round(255 * Math.min(1, Math.max(0, r.opacity)));
+    const aOut = r.onlyReachable ? 0 : Math.round(a * REACH_OUT_ALPHA);
+    const mask = this.filterMask;
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const reachable = flags ? flags[i] === 1 : false;
+      const c = reachable ? inC : outC;
+      out[o] = Math.round(c[0] * 255);
+      out[o + 1] = Math.round(c[1] * 255);
+      out[o + 2] = Math.round(c[2] * 255);
+      out[o + 3] = !mask[i] ? 0 : reachable ? a : flags ? aOut : a;
+    }
+    this.orbitLayer.setColors(out, n);
+  }
+
+  private removeTrack(t: ObservedTrack) {
+    // The polyline destroys its material.
+    if (t.line) t.shard.remove(t.line);
+    t.line = null;
+    t.material = null;
+  }
+
+  private clearTracks() {
+    for (const t of Array.from(this.tracks.values())) this.removeTrack(t);
+    this.tracks.clear();
+  }
+
+  /** Part of a track on show at `now`, [from, to] in ms (nothing when to <= from). */
+  private trackInterval(t: ObservedTrack, now: number, trail: boolean): [number, number] {
+    // Trail: from the first detection (at most one revolution back) to now. Orbit: one revolution centred on now.
+    return trail ? [Math.max(t.first, now - t.span), now] : [now - t.span / 2, now + t.span / 2];
+  }
+
+  /**
+   * Orbits of the observed objects. The geometry of a track covers the part on show at
+   * the time it was built plus TRACK_LEAD revolutions; every frame the shader clips it
+   * to the part on show now, and it is rebuilt only when the clock leaves that window
+   * (or jumps). Each track takes its object's current colour.
+   */
+  private updateTracks() {
+    const prop = this.prop;
+    const sensor = this.sensor;
+    if (!prop || !sensor || !this.displayPV || !this.tracksWanted) {
+      if (this.tracks.size) this.clearTracks();
+      return;
+    }
+    const wall = performance.now();
+    // Which objects: when something changed, and every second while observing.
+    if (this.tracksDirty || (this.sensorRunning && wall - this.trackIdsWall > 1000)) {
+      this.tracksDirty = false;
+      this.trackIdsWall = wall;
+      const ids = this.observedTrackIds();
+      const keep = new Set(ids);
+      for (const [i, t] of Array.from(this.tracks)) {
+        // A track whose first detection changed (after a reset) starts again.
+        if (!keep.has(i) || t.first !== sensor.firstSeenMs[i]) {
+          this.removeTrack(t);
+          this.tracks.delete(i);
+        }
+      }
+      for (const i of ids) {
+        if (this.tracks.has(i)) continue;
+        const o = this.objects[i];
+        this.tracks.set(i, {
+          shard: this.trackShards[i % TRACK_SHARDS],
+          line: null,
+          material: null,
+          first: sensor.firstSeenMs[i],
+          span: Math.min(o.periodMin, 2880) * 60e3,
+          perRev: Math.round(TRACK_SAMPLES_PER_REV * Math.min(4, 1 + 5 * Math.max(0, o.eccentricity - 0.05))),
+          a: 0,
+          step: 0,
+          idx: new Float64Array(0),
+          cut: new Float64Array(0),
+          last: 1,
+          flat: false,
+          ends: false,
+          failed: false,
+        });
+      }
+    }
+
+    const now = this.displayMs;
+    const flat = this.viewMode === "2d";
+    const trail = this.sensorDisplay.trackStyle === "trail";
+    const color = new Cesium.Color();
+    let budgetEnd = 0;
+    for (const [i, t] of this.tracks) {
+      const n = t.idx.length;
+      const end = t.a + t.step * (n - 1);
+      const [v0, v1] = this.trackInterval(t, now, trail);
+      if (!t.failed) {
+        // Needed now (no geometry, wrong view, part on show outside the window), or soon
+        // (the part on show nears the window's end): built within the frame's budget.
+        const need = !t.line || t.flat !== flat || v0 < t.a - t.step || (v1 > end && !t.ends);
+        const soon = v1 > end - 0.15 * t.span && !t.ends;
+        if (need || soon) {
+          if (!budgetEnd) budgetEnd = performance.now() + TRACK_BUILD_BUDGET_MS;
+          if (performance.now() < budgetEnd) this.buildTrack(i, t, flat, v0, v1);
+        }
+      }
+      const line = t.line;
+      const mat = t.material;
+      if (!line || !mat) continue;
+      const range = mat.uniforms.trackRange as Cesium.Cartesian2;
+      if (v1 <= v0 || t.flat !== flat) {
+        range.x = 1;
+        range.y = 0;
+      } else {
+        range.x = this.trackTexCoordAt(t, v0);
+        range.y = this.trackTexCoordAt(t, v1);
+      }
+      mat.uniforms.trackFade = trail ? 0.45 : 1;
+      const isSel = i === this.selected;
+      if (isSel) Cesium.Color.clone(C_SELECT, color).alpha = 0.95;
+      else {
+        unpack(this.colorKey[i] || KEY_OBSERVED, color);
+        color.alpha = trail ? 0.7 : 0.4;
+      }
+      Cesium.Color.clone(color, mat.uniforms.trackColor as Cesium.Color);
+      const width = (isSel ? 2 : trail ? 1.25 : 1) * (flat ? 1.25 : 1);
+      if (line.width !== width) line.width = width;
+    }
+  }
+
+  /** Texture coordinate of time `ms` along a track (clamped to its window). */
+  private trackTexCoordAt(t: ObservedTrack, ms: number): number {
+    const n = t.idx.length;
+    const f = Math.min(n - 1, Math.max(0, (ms - t.a) / t.step));
+    const k = Math.min(n - 2, Math.floor(f));
+    const u = f - k;
+    const c = t.cut[k];
+    // Across the antimeridian: sample k, two vertices at the crossing, sample k + 1.
+    const i = c === c ? (u < c ? t.idx[k] + u / c : t.idx[k] + 2 + (u - c) / (1 - c)) : t.idx[k] + u;
+    return i / t.last;
+  }
+
+  /** New geometry for a track: samples over [from, to + TRACK_LEAD rev]. */
+  private buildTrack(i: number, t: ObservedTrack, flat: boolean, from: number, to: number) {
+    const prop = this.prop!;
+    const step = t.span / t.perRev;
+    // Samples on a grid anchored at the first detection, so that a trail starts exactly there.
+    const k0 = Math.floor((from - t.first) / step);
+    const a = t.first + k0 * step;
+    // The count depends only on the length of the part on show, so a rebuilt track usually
+    // keeps it: Cesium then rewrites that one line instead of its whole collection.
+    const n = Math.round(Math.max(0, to - from) / step) + Math.ceil(TRACK_LEAD * t.perRev) + 2;
+    const path = prop.samplePath(i, a, step, n);
+    const positions: Cesium.Cartesian3[] = [];
+    for (let k = 0; k < n; k++) {
+      const x = path[k * 3];
+      if (x !== x) break; // decayed: the track ends here
+      const y = path[k * 3 + 1];
+      const z = path[k * 3 + 2];
+      if (flat) {
+        // Earth-fixed at the sample's own time: the ground track.
+        const th = gmst(a + k * step);
+        const c = Math.cos(th);
+        const sn = Math.sin(th);
+        positions.push(new Cesium.Cartesian3((c * x + sn * y) * 1000, (-sn * x + c * y) * 1000, z * 1000));
+      } else {
+        positions.push(new Cesium.Cartesian3(x * 1000, y * 1000, z * 1000));
+      }
+    }
+    if (positions.length < 2) {
+      this.removeTrack(t);
+      t.failed = true;
+      return;
+    }
+    const ix = trackIndices(positions, flat);
+    t.a = a;
+    t.step = step;
+    t.idx = ix.idx;
+    t.cut = ix.cut;
+    t.last = ix.last;
+    t.flat = flat;
+    t.ends = positions.length < n;
+    if (t.line) {
+      t.line.positions = positions;
+    } else {
+      t.material = new Cesium.Material({
+        fabric: {
+          type: "SscTrack",
+          uniforms: { trackColor: new Cesium.Color(1, 1, 1, 0), trackRange: new Cesium.Cartesian2(1, 0), trackFade: 1 },
+          source: TRACK_SHADER,
+        },
+        translucent: true,
+      });
+      t.line = t.shard.add({ positions, width: 1, material: t.material });
+    }
+  }
+
   private ellipsoidCandidates(): number[] {
     const s = this.sensor;
     const mode = this.sensorDisplay.ellipsoidMode;
@@ -1591,9 +2157,16 @@ export class SceneEngine {
   }
 
   private pickIndex(pos: Cesium.Cartesian2): number | null {
-    const picked = this.viewer.scene.pick(pos, 7, 7);
-    if (picked && picked.collection === this.points && typeof picked.id === "number") return picked.id;
-    return picked ? (this.overlay?.pick?.(picked) ?? null) : null;
+    const scene = this.viewer.scene;
+    const isDot = (p: { collection?: unknown; id?: unknown } | undefined): p is { id: number } => !!p && p.collection === this.points && typeof p.id === "number";
+    const picked = scene.pick(pos, 7, 7);
+    if (isDot(picked)) return picked.id;
+    if (!picked) return null;
+    const own = this.overlay?.pick?.(picked) ?? null;
+    if (own !== null) return own;
+    // Something else in front (the translucent field of regard, a label): the first dot behind it.
+    const behind = scene.drillPick(pos, PICK_BEHIND, 7, 7).find(isDot);
+    return behind ? behind.id : null;
   }
 
   async setBackend(pref: BackendPreference) {
@@ -1671,6 +2244,12 @@ export class SceneEngine {
         medianSigmaKm: this.medianSigma(),
       },
       selected,
+      reach: {
+        supported: this.orbitLayer.supported,
+        shown: this.orbitLayer.show && !!this.orbitLayer.state,
+        building: this.orbitBuild ? this.orbitBuild.progress : null,
+        drawn: this.orbitLayer.state?.drawn ?? 0,
+      },
     };
   }
 
@@ -1707,6 +2286,8 @@ export class SceneEngine {
   destroy() {
     this.destroyed = true;
     this.cancelScan();
+    this.orbitBuild?.dispose();
+    this.orbitBuild = null;
     this.overlay?.destroy();
     this.overlay = null;
     this.frameWaiters.forEach((w) => w());

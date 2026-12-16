@@ -75,6 +75,16 @@ export class CpuPool {
     });
   }
 
+  /** Each object at its own time (`times[i]`, Unix ms; NaN skips the object). */
+  propagateTimes(times: Float64Array): Promise<Float32Array> {
+    const id = this.nextId++;
+    const out = new Float32Array(times.length * 6);
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { left: this.slots.length, out, resolve, reject });
+      for (const s of this.slots) s.worker.postMessage({ type: "propt", id, times: times.slice(s.start, s.end) } satisfies WorkerRequest);
+    });
+  }
+
   dispose() {
     for (const s of this.slots) s.worker.terminate();
     for (const job of this.pending.values()) job.reject(new Error("pool disposed"));

@@ -247,6 +247,61 @@ export class Propagator {
     }
   }
 
+  /**
+   * Propagate each object to its own time (`times[i]`, Unix ms; NaN skips the object and
+   * returns NaN for it). Used to sample many orbits at once. Calls must not overlap.
+   */
+  async propagateTimes(times: Float64Array): Promise<Float32Array> {
+    if (this.busy) throw new Error("Propagator is busy");
+    this.busy = true;
+    const t0 = performance.now();
+    try {
+      const n = this.count;
+      let maxAbs = 0;
+      for (let i = 0; i < n; i++) {
+        const t = times[i];
+        // Skipped objects are propagated to their epoch and discarded below.
+        const m = t === t ? (t - this.epochMs[i]) / MS_PER_MIN : 0;
+        this.minutes[i] = m;
+        if (m > maxAbs) maxAbs = m;
+        else if (-m > maxAbs) maxAbs = -m;
+      }
+      let out: Float32Array;
+      if (this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES) {
+        out = await this.gpu.propagate_registered_f32(this.setId, this.minutes);
+        this.fixResonant(out);
+      } else if (this.pool) {
+        out = await this.pool.propagateTimes(times);
+      } else {
+        out = new Float32Array(n * 6);
+        for (let i = 0; i < n; i++) this.cpuState(i, this.minutes[i], out, i * 6);
+      }
+      sanitize(out, n);
+      for (let i = 0; i < n; i++) if (times[i] !== times[i]) out[i * 6] = NaN;
+      return out;
+    } finally {
+      this.lastSampleMs = performance.now() - t0;
+      this.busy = false;
+    }
+  }
+
+  /** Duration of the last propagateTimes call (ms). */
+  lastSampleMs = 0;
+
+  /**
+   * Every object at each of `times` on the CPU worker pool alone (null without a pool).
+   * Touches no GPU and no shared state, so it may overlap the other calls: long scans use
+   * it to keep the GPU free for drawing and for the display epochs.
+   */
+  async propagateOnPool(times: number[]): Promise<Float32Array[] | null> {
+    const pool = this.pool;
+    if (!pool) return null;
+    const n = this.count;
+    const outs = await Promise.all(times.map((t) => pool.propagate(t, n)));
+    for (const o of outs) sanitize(o, n);
+    return outs;
+  }
+
   /** Redo, on the CPU, the resonant objects the GPU kernels get wrong (see GPU_RESONANCE_MINUTES). */
   private fixResonant(out: Float32Array) {
     let fixed = 0;
@@ -316,6 +371,21 @@ export class Propagator {
   stateAt(i: number, ms: number): Float64Array {
     const out = new Float64Array(6);
     this.cpuState(i, (ms - this.epochMs[i]) / MS_PER_MIN, out, 0);
+    return out;
+  }
+
+  /** `n` TEME positions (km) at startMs, startMs + stepMs, … (x is NaN where propagation fails). */
+  samplePath(i: number, startMs: number, stepMs: number, n: number): Float64Array {
+    const out = new Float64Array(n * 3);
+    const tmp = new Float64Array(6);
+    const m0 = (startMs - this.epochMs[i]) / MS_PER_MIN;
+    const dm = stepMs / MS_PER_MIN;
+    for (let k = 0; k < n; k++) {
+      this.cpuState(i, m0 + k * dm, tmp, 0);
+      out[k * 3] = tmp[0];
+      out[k * 3 + 1] = tmp[1];
+      out[k * 3 + 2] = tmp[2];
+    }
     return out;
   }
 
