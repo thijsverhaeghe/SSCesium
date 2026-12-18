@@ -2510,11 +2510,6 @@ button.ric__legend-item {
 .object-picker__list button.is-active {
   background: rgba(76, 201, 240, 0.14);
 }
-.ca-loader {
-  display: grid;
-  gap: 6px;
-  margin-top: 8px;
-}
 .ui-linkbtn {
   border: 0;
   background: none;

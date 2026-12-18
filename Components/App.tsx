@@ -62,7 +62,7 @@ import { CaptureGuide } from "./CaptureGuide";
 import { ScenarioBar } from "./ScenarioBar";
 import { ReachBar } from "./ReachBar";
 import { SPEEDS, TimeBar, TimeTrack } from "./TimeBar";
-import { CaState, ConjListMode, ConjunctionPanel, MatchedConjunction, keepConjunction } from "./panels/ConjunctionPanel";
+import { ConjListMode, ConjunctionPanel, MatchedConjunction, keepConjunction } from "./panels/ConjunctionPanel";
 import { CountryPanel } from "./panels/CountryPanel";
 import { DEFAULT_GEO_WINDOW, GeoPanel, GeoWindowSpec } from "./panels/GeoPanel";
 import { DataPanel } from "./panels/DataPanel";
@@ -279,7 +279,6 @@ export default function App() {
   const [showRic, setShowRic] = React.useState(true);
   const [camLocked, setCamLocked] = React.useState(false);
   const [conjList, setConjList] = React.useState<ConjListMode>("upcoming");
-  const [ca, setCa] = React.useState<CaState>({ loading: false, error: null, events: null, generated: null });
   const [activeConj, setActiveConj] = React.useState<string | null>(null);
   const [sourceEvent, setSourceEvent] = React.useState<ConjunctionEvent | null>(null);
   const focusAfterAnalysis = React.useRef(false);
@@ -712,12 +711,12 @@ export default function App() {
   React.useEffect(() => conjOv?.setSettings(conjSettings), [conjOv, conjSettings]);
   const analyses = React.useMemo(() => (conjOv && conjRev ? conjOv.analyses : []), [conjOv, conjRev]);
 
-  // EU SST conjunctions (Large vs. Large, stored; collision avoidance, this tab only), matched to the catalogue.
+  // EU SST Large vs. Large conjunctions (stored with the re-entry data), matched to the catalogue.
   const conjEvents = React.useMemo<MatchedConjunction[]>(() => {
     const find = (o: ConjunctionObject) =>
       (o.norad !== null ? lookups.norad.get(o.norad) : undefined) ?? (o.cospar ? lookups.cospar.get(o.cospar.toUpperCase()) : undefined) ?? null;
-    return [...(ca.events ?? []), ...(eusst.dataset?.lvsl ?? [])].map((ev) => ({ ev, p: find(ev.primary), s: find(ev.secondary) }));
-  }, [eusst.dataset, ca.events, lookups]);
+    return (eusst.dataset?.lvsl ?? []).map((ev) => ({ ev, p: find(ev.primary), s: find(ev.secondary) }));
+  }, [eusst.dataset, lookups]);
   const shownConj = React.useMemo(() => {
     const nowMs = nowMin * 60000;
     const list = conjEvents.filter((m) => keepConjunction(m.ev, conjList, nowMs));
@@ -771,22 +770,6 @@ export default function App() {
       setActiveConj(null);
     }
     setConjSetup(next);
-  };
-
-  const loadCa = async (username: string, password: string) => {
-    setCa((c) => ({ ...c, loading: true, error: null }));
-    try {
-      const res = await fetch("/api/eusst-ca", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password }),
-      });
-      const j = await res.json();
-      if (!res.ok) throw new Error(j.error ? `${j.message}: ${j.error}` : j.message);
-      setCa({ loading: false, error: null, events: j.events, generated: j.generated });
-    } catch (e) {
-      setCa((c) => ({ ...c, loading: false, error: e instanceof Error ? e.message : String(e) }));
-    }
   };
 
   // ---- GEO overlay ---------------------------------------------------------------
@@ -1051,11 +1034,11 @@ export default function App() {
       });
       for (const m of shownConj.slice(0, 40)) {
         const e = m.ev;
-        const color = e.source === "ca" ? "#ff4d6d" : "#ffd166";
+        const color = "#ffd166";
         rows.push({
           id: `eu-${e.source}-${e.eventId}`,
           label: `${e.primary.name} ↔ ${e.secondary.name}`,
-          sublabel: `EU SST ${e.source === "ca" ? "CA" : "L vs L"} · ${e.missKm === null ? "—" : fmtKm(e.missKm)}`,
+          sublabel: `EU SST L vs L · ${e.missKm === null ? "—" : fmtKm(e.missKm)}`,
           color,
           active: e.eventId === activeConj,
           onSelect: () => analyseEvent(m),
@@ -1560,8 +1543,6 @@ export default function App() {
                       totalEvents={conjEvents.length}
                       listMode={conjList}
                       onListMode={setConjList}
-                      ca={ca}
-                      onLoadCa={loadCa}
                       activeEvent={activeConj}
                       onAnalyse={analyseEvent}
                       objects={objects}

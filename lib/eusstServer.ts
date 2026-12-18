@@ -1,6 +1,11 @@
 // Server-side access to the EU SST Service Provision API and storage of the
 // downloaded re-entry data. Never import this from browser code.
 //
+// Endpoints: GET only, through eusstApiUrl() (lib/eusstEndpoints.ts), which
+// refuses every path outside the services the account is approved for (Re-entry
+// and Large vs. Large). Never add calls to collision avoidance (/api/ca/event,
+// /api/ca/product) or any upload: EU SST logs them as errors on the account.
+//
 // Sign-in: OAuth2 password grant (Keycloak). The client id/secret identify
 // this application (EUSST_CLIENT_ID, EUSST_CLIENT_SECRET); the username and
 // password are a person's EU SST account, entered in the Re-entries panel
@@ -16,7 +21,6 @@ import fs from "fs";
 import path from "path";
 import {
   ConjunctionEvent,
-  ConjunctionSource,
   EusstDataset,
   ReentryEvent,
   conjunctionFromApi,
@@ -24,10 +28,9 @@ import {
   eventFromApi,
   historyItemFromProduct,
 } from "./eusst";
+import { eusstApiUrl } from "./eusstEndpoints";
 
 const TOKEN_URL = "https://portalidp.eusst.eu/realms/EUSST/protocol/openid-connect/token";
-const API = "https://portalusersapi.eusst.eu";
-const API_VERSION = "2.4";
 const EVENT_DAYS = 150; // events updated within this many days
 const HISTORY_DAYS = 10; // window history for events whose window ended at most this long ago
 const BLOB_PREFIX = "eusst/";
@@ -100,8 +103,8 @@ export class EusstHttpError extends Error {
 }
 
 async function apiGet(token: string, pathAndQuery: string): Promise<unknown> {
-  const sep = pathAndQuery.includes("?") ? "&" : "?";
-  const res = await fetch(`${API}${pathAndQuery}${sep}api-version=${API_VERSION}`, {
+  const res = await fetch(eusstApiUrl(pathAndQuery), {
+    method: "GET",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
   });
   if (!res.ok) throw new EusstHttpError(`EU SST API ${pathAndQuery.split("?")[0]}: HTTP ${res.status}`, res.status);
@@ -111,7 +114,8 @@ async function apiGet(token: string, pathAndQuery: string): Promise<unknown> {
 /** The PDF of a re-entry report, by EU SST's numeric product id (ReentryEvent.downloadId). */
 export async function fetchReportPdf(token: string, downloadId: string): Promise<ArrayBuffer> {
   if (!isDownloadId(downloadId)) throw new Error("Invalid product id");
-  const res = await fetch(`${API}/api/re/product/${downloadId}?api-version=${API_VERSION}`, {
+  const res = await fetch(eusstApiUrl(`/api/re/product/${downloadId}`), {
+    method: "GET",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
   });
   if (!res.ok) throw new Error(`EU SST API /api/re/product: HTTP ${res.status}`);
@@ -174,12 +178,12 @@ const CONJ_EVENT_DAYS = 60; // events updated within this many days
 const CONJ_HISTORY_DAYS = 10; // product history for events whose TCA is at most this long ago
 
 /**
- * Conjunction events of one kind: Large vs. Large ("lvsl", open to every EU SST
- * user) or the account's organisation's own events ("ca", 403 without
- * registered satellites). With the product history of recent events.
+ * EU SST's Large vs. Large conjunction events, with the product history of
+ * recent events. (Collision-avoidance events, /api/ca/event, are a different
+ * service that the account is not approved for: never request them.)
  */
-export async function downloadConjunctions(token: string, source: ConjunctionSource, nowMs = Date.now()): Promise<ConjunctionEvent[]> {
-  const base = source === "lvsl" ? "/api/ca/lvsl/event" : "/api/ca/event";
+export async function downloadLvsl(token: string, nowMs = Date.now()): Promise<ConjunctionEvent[]> {
+  const base = "/api/ca/lvsl/event";
   const q = new URLSearchParams({
     $top: "300",
     $orderby: "updateDate desc",
@@ -188,7 +192,7 @@ export async function downloadConjunctions(token: string, source: ConjunctionSou
   const raw = await apiGet(token, `${base}?${q}`);
   if (!Array.isArray(raw)) throw new Error("EU SST API returned an unexpected conjunction list");
   const events = raw
-    .map((e) => conjunctionFromApi(e as Record<string, unknown>, source))
+    .map((e) => conjunctionFromApi(e as Record<string, unknown>))
     .filter((e): e is ConjunctionEvent => !!e);
 
   const recent = events.filter((e) => e.tcaMs > nowMs - CONJ_HISTORY_DAYS * 86400000 && e.totalProducts > 1);
@@ -399,7 +403,7 @@ export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<Eu
   const dataset = await downloadReentryDataset(token);
   dataset.trigger = trigger;
   try {
-    dataset.lvsl = await downloadConjunctions(token, "lvsl");
+    dataset.lvsl = await downloadLvsl(token);
   } catch (e) {
     dataset.lvslError = e instanceof Error ? e.message : String(e);
     console.warn("EU SST Large vs. Large conjunctions unavailable:", dataset.lvslError);

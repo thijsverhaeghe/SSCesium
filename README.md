@@ -210,16 +210,20 @@ products). Signing in uses EU SST's OAuth2 password grant: the application is id
 
 ## EU SST conjunction data
 
-The Conjunctions scenario uses the same API (collision avoidance, `/api/ca/…`).
+The Conjunctions scenario uses EU SST's Large vs. Large screening (`/api/ca/lvsl/…`).
+
+- **Approved services only.** The EU SST account is approved for Re-entry Analysis (RE),
+  Fragmentation Analysis (FG) and Large vs. Large screening (LvsL), not for collision
+  avoidance (CA). EU SST logs every request to a service an account is not approved for as
+  an error. So every API request goes through `lib/eusstEndpoints.ts`: GET only, and only to
+  the RE and LvsL paths listed there. Anything else (`/api/ca/event`, ephemeris uploads, …)
+  is refused before it is sent. Add a path there only after EU SST has approved the service,
+  and never probe an endpoint to see whether the account has access.
 
 - **Large vs. Large (LvsL).** EU SST's screening of large objects against each other. Each
   EU SST update (above) also downloads the LvsL events updated in the last 60 days, with the
   product history of recent ones, and stores them with the re-entry data, for everyone with
   the site password. The tab lists upcoming events, the last 30 days or all of them.
-- **Your organisation's events (CA).** *My organisation's collision-avoidance events* signs in
-  with your own EU SST account through `/api/eusst-ca` and shows the events in your browser
-  tab only: they are **never stored** on the site, and are gone when the tab is closed.
-  Accounts without collision-avoidance access get a clear message (EU SST answers 403).
 - **Method.** EU SST's values (TCA, miss distance, RTN components, probability) are shown as
   they come. The site's own numbers come from SGP4 with the Space-Track element sets and are
   indicative: element sets are not covariance-bearing ephemerides, and errors of a few km
@@ -316,9 +320,10 @@ pages/api/get-tle.ts      tells the client where the catalogue is (newest of Blo
 lib/catalogStore.ts       Blob naming and the newest-catalogue rule
 pages/api/update-tle.ts   Space-Track download (GP class, last 30 days, with metadata)
 pages/api/eusst-*.ts      EU SST update with a user's account (download + store), stored data, PDF reports,
-                          scheduled refresh (eusst-cron.ts), organisation CA events (eusst-ca.ts, never stored)
+                          scheduled refresh (eusst-cron.ts)
 vercel.json               Vercel Cron schedule for the EU SST refresh
 lib/eusstServer.ts        EU SST sign-in, download and storage (server only)
+lib/eusstEndpoints.ts     the only EU SST endpoints the site may call (RE and LvsL, GET only)
 lib/eusst.ts              EU SST data model and conversion from the API
 Components/App.tsx        state, boot sequence, scenarios, layout
 Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, ProfilePanel.tsx

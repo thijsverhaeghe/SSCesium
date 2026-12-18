@@ -19,7 +19,6 @@ import { OrbitControl } from "./OrbitControl";
 import { ObjectPicker } from "./ObjectPicker";
 import { EusstDataStatus, EusstState } from "./ReentryPanel";
 
-const USER_KEY = "ssc-eusst-username";
 const TLE_OLD_MS = 3 * 86400e3;
 
 export interface MatchedConjunction {
@@ -36,13 +35,6 @@ export function keepConjunction(e: ConjunctionEvent, mode: ConjListMode, nowMs: 
   return true;
 }
 
-export interface CaState {
-  loading: boolean;
-  error: string | null;
-  events: ConjunctionEvent[] | null;
-  generated: string | null;
-}
-
 export const fmtPc = (pc: number | null) => (pc === null ? "—" : pc === 0 ? "0" : pc < 1e-10 ? "< 1e-10" : pc.toExponential(1));
 const hms = (ms: number) => new Date(ms).toISOString().slice(11, 19);
 
@@ -57,8 +49,8 @@ function ConjCard({ m, nowMs, active, onAnalyse }: { m: MatchedConjunction; nowM
   return (
     <article className={`conj-card${active ? " is-selected" : ""}${e.tcaMs < nowMs ? " is-past" : ""}`}>
       <header className="conj-card__head">
-        <span className={`tag ${e.source === "ca" ? "tag--accent" : "tag--plain"}`} title={e.source === "ca" ? "Collision avoidance (your organisation)" : "EU SST Large vs. Large screening"}>
-          {e.source === "ca" ? "CA" : "L vs L"}
+        <span className="tag tag--plain" title="EU SST Large vs. Large screening">
+          L vs L
         </span>
         <span className={`conj-card__when${e.tcaMs >= nowMs ? " is-upcoming" : ""}`}>TCA {relTca(e.tcaMs, nowMs)}</span>
       </header>
@@ -109,52 +101,6 @@ function ConjCard({ m, nowMs, active, onAnalyse }: { m: MatchedConjunction; nowM
   );
 }
 
-/** The organisation's own collision-avoidance events: loaded with the user's account, kept in this browser only. */
-function CaLoader({ ca, onLoad }: { ca: CaState; onLoad: (username: string, password: string) => void }) {
-  const [open, setOpen] = React.useState(false);
-  const [username, setUsername] = React.useState("");
-  const [password, setPassword] = React.useState("");
-  React.useEffect(() => setUsername(localStorage.getItem(USER_KEY) ?? ""), []);
-  return (
-    <div className="ca-loader">
-      <button type="button" className="ui-linkbtn" onClick={() => setOpen(!open)} aria-expanded={open}>
-        {open ? "▾" : "▸"} My organisation&apos;s collision-avoidance events
-      </button>
-      {open && (
-        <form
-          className="ui-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!username || !password) return;
-            localStorage.setItem(USER_KEY, username);
-            onLoad(username, password);
-            setPassword("");
-          }}
-        >
-          <span className="small ui-muted">
-            EU SST gives these only to organisations with satellites registered for collision avoidance. They are loaded for you alone, kept in
-            this browser tab and never stored on the site.
-          </span>
-          <input className="ui-input" autoComplete="username" placeholder="EU SST username" value={username} onChange={(e) => setUsername(e.target.value)} />
-          <input
-            className="ui-input"
-            type="password"
-            autoComplete="current-password"
-            placeholder="Password (used once, not stored)"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-          <Button type="submit" variant="primary" disabled={ca.loading || !username || !password}>
-            {ca.loading ? "Loading…" : "Load with my EU SST account"}
-          </Button>
-        </form>
-      )}
-      {ca.error && <p className="ui-warn small">{ca.error}</p>}
-      {ca.events && <p className="ui-ok small">{ca.events.length} collision-avoidance events loaded (this tab only).</p>}
-    </div>
-  );
-}
-
 export interface ConjunctionPanelProps {
   state: EusstState;
   onReload: () => void;
@@ -162,8 +108,6 @@ export interface ConjunctionPanelProps {
   totalEvents: number;
   listMode: ConjListMode;
   onListMode: (m: ConjListMode) => void;
-  ca: CaState;
-  onLoadCa: (username: string, password: string) => void;
   activeEvent: string | null;
   onAnalyse: (m: MatchedConjunction) => void;
   objects: SpaceObject[];
@@ -254,7 +198,6 @@ export function ConjunctionPanel(p: ConjunctionPanelProps) {
             />
           ))}
         </div>
-        <CaLoader ca={p.ca} onLoad={p.onLoadCa} />
       </Section>
 
       <Section title="Objects">

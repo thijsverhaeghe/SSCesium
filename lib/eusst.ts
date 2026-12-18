@@ -88,12 +88,12 @@ export interface ReentryEvent {
 }
 
 // ---------------------------------------------------------------------------
-// Conjunctions: EU SST's Large vs. Large screening (/api/ca/lvsl, every EU SST
-// user) and an organisation's own collision-avoidance events (/api/ca/event,
-// only for organisations with registered satellites; never stored on the site).
+// Conjunctions: EU SST's Large vs. Large screening (/api/ca/lvsl/...). The
+// account is not approved for collision avoidance (/api/ca/event): the site
+// never requests it (lib/eusstEndpoints.ts).
 // Distances arrive in metres and speeds in m/s (CDM convention); stored in km, km/s.
 
-export type ConjunctionSource = "lvsl" | "ca";
+export type ConjunctionSource = "lvsl";
 
 export interface ConjunctionObject {
   name: string;
@@ -301,11 +301,11 @@ const noradOf = (v: unknown) => {
   return t && /^\d+$/.test(t) ? parseInt(t, 10) : null;
 };
 
-function conjObject(p: Raw, side: "primary" | "secondary", lvsl: boolean): ConjunctionObject {
+function conjObject(p: Raw, side: "primary" | "secondary"): ConjunctionObject {
   const cap = side === "primary" ? "primary" : "secondary";
   return {
     name: str(p[`${cap}ObjectName`]) ?? "Unknown object",
-    norad: noradOf(lvsl ? p[`${cap}ObjectDesignator`] : p[`${cap}NoradId`]),
+    norad: noradOf(p[`${cap}ObjectDesignator`]), // LvsL gives the NORAD number here
     cospar:
       str(p[`${cap}ObjectInternationalDesignator`]) ?? str(p[`${cap}InternationalDesignator`]) ?? "",
     hbrM: num(p[`${cap}ObjectHBR`]),
@@ -318,7 +318,7 @@ function conjObject(p: Raw, side: "primary" | "secondary", lvsl: boolean): Conju
   };
 }
 
-/** One product (Large vs. Large or CA) -> history item (null without a TCA). */
+/** One Large vs. Large product -> history item (null without a TCA). */
 export function conjunctionHistoryItem(p: Raw): ConjunctionHistoryItem | null {
   const tcaMs = parseUtc(p.tca);
   if (tcaMs === null) return null;
@@ -332,15 +332,14 @@ export function conjunctionHistoryItem(p: Raw): ConjunctionHistoryItem | null {
   };
 }
 
-/** One /api/ca/lvsl/event or /api/ca/event item -> ConjunctionEvent (null without a TCA). */
-export function conjunctionFromApi(e: Raw, source: ConjunctionSource): ConjunctionEvent | null {
+/** One /api/ca/lvsl/event item -> ConjunctionEvent (null without a TCA). */
+export function conjunctionFromApi(e: Raw): ConjunctionEvent | null {
   const p = (e.lastProduct ?? {}) as Raw;
   const tcaMs = parseUtc(p.tca);
   if (tcaMs === null) return null;
-  const lvsl = source === "lvsl";
   const relV = num(p.relativeVelocity);
   return {
-    source,
+    source: "lvsl",
     eventId: str(e.eventId) ?? str(p.eventId) ?? String(e.id ?? ""),
     updateMs: parseUtc(e.updateDate),
     totalProducts: num(e.totalProducts) ?? 1,
@@ -357,8 +356,8 @@ export function conjunctionFromApi(e: Raw, source: ConjunctionSource): Conjuncti
     scaledPc: num(p.scaledCollisionProbability) ?? num(p.scaledPoC),
     pcMethod: str(p.poCMethod),
     risk: str(p.eventRiskCurrent),
-    primary: conjObject(p, "primary", lvsl),
-    secondary: conjObject(p, "secondary", lvsl),
+    primary: conjObject(p, "primary"),
+    secondary: conjObject(p, "secondary"),
     history: [],
   };
 }
