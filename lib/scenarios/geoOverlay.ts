@@ -2,8 +2,8 @@
 // geostationary radius with longitude marks, and a waterfall plot (longitude
 // against time, Components/WaterfallPlot.tsx) computed here by propagating the
 // catalogue over a time window in the background. Objects of interest are
-// highlighted on the globe and in the plot alike; the plot's longitude range
-// is marked on the ring.
+// highlighted on the globe and in the plot alike, and the other objects can be
+// dimmed or hidden in both; the plot's longitude range is marked on the ring.
 
 import * as Cesium from "cesium";
 import { gmst } from "../astro";
@@ -28,13 +28,19 @@ export const DRIFT_LABEL: Record<DriftClass, string> = {
 export const INTEREST_HEX = "#7df9ff";
 const KEPT_LIMIT = 0.1; // °/day
 
+export type GeoOthers = "show" | "dim" | "hide";
+
 export interface GeoSettings {
   colorBy: "drift" | "display";
   showRing: boolean;
-  dimOthers: boolean; // when objects of interest are set
+  /** The objects that are not of interest, on the globe and in the plot (only when objects of interest are set). */
+  others: GeoOthers;
 }
 
-export const DEFAULT_GEO_SETTINGS: GeoSettings = { colorBy: "drift", showRing: true, dimOthers: true };
+export const DEFAULT_GEO_SETTINGS: GeoSettings = { colorBy: "drift", showRing: true, others: "dim" };
+
+/** How the other objects are shown: as set, or "show" while there are no objects of interest. */
+export const effectiveOthers = (others: GeoOthers, interestCount: number): GeoOthers => (interestCount > 0 ? others : "show");
 
 /** Longitudes (degrees east, −180…180; NaN = no position) of the GEO objects at regular times. */
 export interface Waterfall {
@@ -124,7 +130,8 @@ export class GeoOverlay implements ScenarioOverlay {
   setSettings(next: GeoSettings) {
     const prev = this.settings;
     this.settings = { ...next };
-    if (prev.colorBy !== next.colorBy || prev.dimOthers !== next.dimOthers) this.engine.markColorsDirty();
+    if (prev.colorBy !== next.colorBy || prev.others !== next.others) this.engine.markColorsDirty();
+    if (prev.others !== next.others) this.engine.refreshVisibility();
     this.ring.show = next.showRing;
     this.ringLabels.show = next.showRing;
     this.arc.show = next.showRing;
@@ -135,6 +142,7 @@ export class GeoOverlay implements ScenarioOverlay {
     for (const i of ids) this.isInterest[i] = 1;
     this.interest = ids.slice();
     this.engine.markColorsDirty();
+    this.engine.refreshVisibility();
     this.engine.markOrbitsDirty();
     this.lastLabelMs = 0;
   }
@@ -204,7 +212,7 @@ export class GeoOverlay implements ScenarioOverlay {
   // Hooks
 
   color(i: number): number {
-    const dim = this.settings.dimOthers && this.interest.length > 0 && !this.isInterest[i];
+    const dim = effectiveOthers(this.settings.others, this.interest.length) === "dim" && !this.isInterest[i];
     let key = 0;
     if (this.settings.colorBy === "drift" && this.isGeo[i]) key = this.driftKeys[this.driftClass(i)];
     if (!dim) return key;
@@ -220,6 +228,10 @@ export class GeoOverlay implements ScenarioOverlay {
 
   size(i: number, base: number): number {
     return this.isInterest[i] ? base + 4 : base;
+  }
+
+  visible(i: number): boolean {
+    return this.isInterest[i] === 1 || effectiveOthers(this.settings.others, this.interest.length) !== "hide";
   }
 
   forceShow(i: number): boolean {

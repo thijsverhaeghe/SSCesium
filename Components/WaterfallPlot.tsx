@@ -1,15 +1,17 @@
 import React from "react";
 import type { SpaceObject } from "@/lib/catalog";
-import { INTEREST_HEX, Waterfall, lonAt, wrapLon } from "@/lib/scenarios/geoOverlay";
+import { GeoOthers, INTEREST_HEX, Waterfall, effectiveOthers, lonAt, wrapLon } from "@/lib/scenarios/geoOverlay";
 import { PLOT_FONT, PlotDock, fitCanvas } from "./PlotDock";
 
 // GEO waterfall: sub-satellite longitude (x) against time (y, running down),
 // one trace per GEO object. Station-kept objects draw near-vertical lines,
 // drifting ones slant. The traces are drawn once into an off-screen canvas;
 // the clock line, the current positions, the objects of interest and the
-// selected object are drawn on top every frame. Wheel: zoom in longitude;
-// drag: pan; click a trace: add or remove it as an object of interest. The
-// date strip on the left, the clock line, or Shift + click/drag move the clock.
+// selected object are drawn on top every frame. The other traces can be dimmed
+// or hidden (GeoSettings.others, shared with the globe). Wheel: zoom in
+// longitude; drag: pan; click a trace: add or remove it as an object of
+// interest. The date strip on the left, the clock line, or Shift + click/drag
+// move the clock.
 
 const PAD = { l: 52, r: 10, t: 8, b: 24 };
 const LON_STEPS = [0.5, 1, 2, 5, 10, 15, 30, 45, 60, 90];
@@ -48,7 +50,8 @@ export function WaterfallPlot({
   selected,
   colorOf,
   colorKey,
-  dimOthers,
+  others,
+  onOthers,
   lonRange,
   onLonRange,
   getTime,
@@ -65,7 +68,8 @@ export function WaterfallPlot({
   selected: number | null;
   colorOf: (i: number, slot: number) => string;
   colorKey: string;
-  dimOthers: boolean;
+  others: GeoOthers;
+  onOthers: (o: GeoOthers) => void;
   lonRange: [number, number];
   onLonRange: (r: [number, number]) => void;
   getTime: () => number;
@@ -78,8 +82,12 @@ export function WaterfallPlot({
   const bgRef = React.useRef<{ canvas: HTMLCanvasElement; key: string } | null>(null);
   const geoRef = React.useRef<Geometry | null>(null);
   const [hover, setHover] = React.useState<{ i: number; x: number; y: number; lon: number; t: number } | null>(null);
-  const props = React.useRef({ waterfall, interest, selected, colorOf, colorKey, dimOthers, lonRange, objects, hover });
-  props.current = { waterfall, interest, selected, colorOf, colorKey, dimOthers, lonRange, objects, hover };
+  const props = React.useRef({ waterfall, interest, selected, colorOf, colorKey, others, lonRange, objects, hover });
+  props.current = { waterfall, interest, selected, colorOf, colorKey, others, lonRange, objects, hover };
+  const mode = effectiveOthers(others, interest.length);
+  // The toolbar's "Only of interest" switches back to the mode in use before it.
+  const lastShown = React.useRef<GeoOthers>("dim");
+  if (others !== "hide") lastShown.current = others;
 
   React.useEffect(() => {
     let raf = 0;
@@ -108,19 +116,19 @@ export function WaterfallPlot({
       geoRef.current = g;
       // Background: grid and every trace, redrawn only when something it shows changes.
       const dpr = window.devicePixelRatio || 1;
-      const dim = p.dimOthers && p.interest.length > 0;
-      const key = `${revision}|${p.lonRange.join(",")}|${W}x${H}@${dpr}|${p.colorKey}|${dim}`;
+      const others = effectiveOthers(p.others, p.interest.length);
+      const key = `${revision}|${p.lonRange.join(",")}|${W}x${H}@${dpr}|${p.colorKey}|${others}`;
       if (!bgRef.current || bgRef.current.key !== key) {
         const bg = bgRef.current?.canvas ?? document.createElement("canvas");
         bg.width = Math.round(W * dpr);
         bg.height = Math.round(H * dpr);
         const bctx = bg.getContext("2d")!;
         bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawBackground(bctx, g, wf, p.colorOf, dim);
+        drawBackground(bctx, g, wf, p.colorOf, others);
         bgRef.current = { canvas: bg, key };
       }
       ctx.drawImage(bgRef.current.canvas, 0, 0, W, H);
-      drawLive(ctx, g, wf, getTime(), p.interest, p.selected, p.objects, p.colorOf, p.hover?.i ?? null);
+      drawLive(ctx, g, wf, getTime(), p.interest, p.selected, p.objects, p.colorOf, p.hover?.i ?? null, others === "hide");
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
@@ -133,12 +141,18 @@ export function WaterfallPlot({
     if (!g || !wf || py < PAD.t || py > PAD.t + g.ph || px < PAD.l || px > PAD.l + g.pw) return null;
     const t = g.t0 + ((py - PAD.t) / g.ph) * (g.t1 - g.t0);
     let best: { i: number; lon: number; t: number; d: number } | null = null;
-    for (let j = 0; j < wf.ids.length; j++) {
+    const consider = (j: number) => {
+      if (j < 0) return;
       const lon = lonAt(wf, j, t);
-      if (lon !== lon) continue;
+      if (lon !== lon) return;
       const d = Math.abs(xOf(g, lon) - px);
       if (d < 6 && (!best || d < best.d)) best = { i: wf.ids[j], lon, t, d };
-    }
+    };
+    if (mode === "hide") {
+      // Only the traces on show: the objects of interest and the selected object.
+      for (const i of interest) consider(wf.slot[i]);
+      if (selected !== null) consider(wf.slot[selected]);
+    } else for (let j = 0; j < wf.ids.length; j++) consider(j);
     return best;
   };
   // "pan" drags the longitude range; "time" scrubs the clock (date strip, clock line or Shift).
@@ -171,6 +185,34 @@ export function WaterfallPlot({
     if (mid > 180) lo -= 360;
     if (mid < -180) lo += 360;
     onLonRange([Math.round(lo * 100) / 100, Math.round((lo + span) * 100) / 100]);
+  };
+  /** Zooms the longitudes to the smallest arc that holds the objects of interest over the whole window. */
+  const fitInterest = () => {
+    const wf = waterfall;
+    if (!wf) return;
+    const lons: number[] = [];
+    for (const i of interest) {
+      const j = wf.slot[i];
+      if (j < 0) continue;
+      for (let k = 0; k < wf.nT; k++) {
+        const v = wf.lon[j * wf.nT + k];
+        if (v === v) lons.push(v);
+      }
+    }
+    if (!lons.length) return;
+    lons.sort((a, b) => a - b);
+    // The arc starts just after the largest gap between neighbouring longitudes (the dateline wrap included).
+    let gap = lons[0] + 360 - lons[lons.length - 1];
+    let start = lons[0];
+    for (let k = 1; k < lons.length; k++) {
+      if (lons[k] - lons[k - 1] > gap) {
+        gap = lons[k] - lons[k - 1];
+        start = lons[k];
+      }
+    }
+    const span = 360 - gap;
+    const pad = Math.max(0.5, span * 0.1);
+    setRange(start - pad, start + span + pad);
   };
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const g = geoRef.current;
@@ -238,6 +280,7 @@ export function WaterfallPlot({
 
   const wf = waterfall;
   const hoverSlot = hover && wf ? wf.slot[hover.i] : -1;
+  const interestShown = wf ? interest.filter((i) => wf.slot[i] >= 0).length : 0;
   const counts = React.useMemo(() => {
     const c = { kept: 0, east: 0, west: 0, unknown: 0 };
     if (wf) for (const k of wf.cls) c[k]++;
@@ -251,7 +294,9 @@ export function WaterfallPlot({
       onClose={onClose}
       title="GEO waterfall"
       subtitle={
-        wf
+        wf && mode === "hide"
+          ? `Only the objects of interest: ${interestShown} of ${wf.ids.length.toLocaleString("en-US")} objects`
+          : wf
           ? `${wf.ids.length.toLocaleString("en-US")} objects · ${counts.kept} station-kept · ${counts.east} drifting east · ${counts.west} west`
           : progress !== null
             ? `Computing… ${Math.round(progress * 100)}%`
@@ -262,6 +307,22 @@ export function WaterfallPlot({
           <span className="ui-muted small">
             {fmtLon(lonRange[0], lonRange[1] - lonRange[0] < 20 ? 1 : 0)} – {fmtLon(lonRange[1], lonRange[1] - lonRange[0] < 20 ? 1 : 0)}
           </span>
+          {interest.length > 0 && (
+            <>
+              <button
+                type="button"
+                className={`ui-btn ui-btn--small${others === "hide" ? " ui-btn--primary" : ""}`}
+                onClick={() => onOthers(others === "hide" ? lastShown.current : "hide")}
+                aria-pressed={others === "hide"}
+                title="Show only the objects of interest, in the plot and on the globe"
+              >
+                Only of interest
+              </button>
+              <button type="button" className="ui-btn ui-btn--small" onClick={fitInterest} title="Zoom the longitudes to the objects of interest">
+                Fit
+              </button>
+            </>
+          )}
           <button type="button" className="ui-btn ui-btn--small" onClick={() => onLonRange([-180, 180])} disabled={lonRange[1] - lonRange[0] >= 360}>
             All
           </button>
@@ -317,7 +378,7 @@ function lonStep(span: number, px: number) {
   return LON_STEPS.find((s) => s >= target) ?? 90;
 }
 
-function drawBackground(ctx: CanvasRenderingContext2D, g: Geometry, wf: Waterfall, colorOf: (i: number, slot: number) => string, dim: boolean) {
+function drawBackground(ctx: CanvasRenderingContext2D, g: Geometry, wf: Waterfall, colorOf: (i: number, slot: number) => string, others: GeoOthers) {
   ctx.clearRect(0, 0, g.W, g.H);
   ctx.font = PLOT_FONT;
   // Longitude grid
@@ -353,7 +414,8 @@ function drawBackground(ctx: CanvasRenderingContext2D, g: Geometry, wf: Waterfal
     ctx.fillText(midnight ? iso.slice(5, 10) : iso.slice(11, 16), PAD.l - 6, y);
   }
 
-  // Traces, batched by colour
+  // Traces, batched by colour (none when only the objects of interest are shown: drawLive draws those)
+  if (others === "hide") return;
   ctx.save();
   ctx.beginPath();
   ctx.rect(PAD.l, PAD.t, g.pw, g.ph);
@@ -366,7 +428,7 @@ function drawBackground(ctx: CanvasRenderingContext2D, g: Geometry, wf: Waterfal
     else byColor.set(c, [j]);
   }
   ctx.lineWidth = 1;
-  ctx.globalAlpha = dim ? 0.22 : 0.75;
+  ctx.globalAlpha = others === "dim" ? 0.22 : 0.75;
   for (const [color, list] of byColor) {
     ctx.strokeStyle = color;
     ctx.beginPath();
@@ -414,7 +476,8 @@ function drawLive(
   selected: number | null,
   objects: SpaceObject[],
   colorOf: (i: number, slot: number) => string,
-  hover: number | null
+  hover: number | null,
+  onlyInterest: boolean
 ) {
   ctx.save();
   ctx.beginPath();
@@ -440,8 +503,8 @@ function drawLive(
   const inWindow = t >= g.t0 && t <= g.t1;
   if (inWindow) {
     const y = Math.round(yOf(g, t)) + 0.5;
-    // Where everyone is now
-    for (let j = 0; j < wf.ids.length; j++) {
+    // Where everyone is now (the objects of interest get their own marks below)
+    for (let j = 0; !onlyInterest && j < wf.ids.length; j++) {
       const lon = lonAt(wf, j, t);
       if (lon !== lon) continue;
       const x = xOf(g, lon);

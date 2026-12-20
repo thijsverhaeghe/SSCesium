@@ -2,7 +2,7 @@ import React from "react";
 import type { SpaceObject } from "@/lib/catalog";
 import type { OrbitMode } from "@/lib/engine";
 import { fmtUtc } from "@/lib/format";
-import { DRIFT_HEX, DRIFT_LABEL, DriftClass, GeoSettings, Waterfall, lonAt } from "@/lib/scenarios/geoOverlay";
+import { DRIFT_HEX, DRIFT_LABEL, DriftClass, GeoOthers, GeoSettings, Waterfall, lonAt } from "@/lib/scenarios/geoOverlay";
 import { fmtLon } from "../WaterfallPlot";
 import { Button, Field, Note, Section, Segmented, Toggle } from "../ui/controls";
 import { OrbitControl } from "./OrbitControl";
@@ -189,7 +189,18 @@ export function GeoPanel(p: {
             <Button onClick={() => p.onInterest([])}>Clear</Button>
           </div>
         )}
-        <Toggle label="Dim the other objects" hint="when objects of interest are set" checked={p.settings.dimOthers} onChange={(v) => p.onSettings({ dimOthers: v })} />
+        <Field label="Other objects" hint="globe and plot alike">
+          <Segmented<GeoOthers>
+            size="sm"
+            value={p.settings.others}
+            onChange={(others) => p.onSettings({ others })}
+            options={[
+              { value: "show", label: "Show" },
+              { value: "dim", label: "Dim" },
+              { value: "hide", label: "Hide", title: "Only the objects of interest" },
+            ]}
+          />
+        </Field>
       </Section>
 
       <Section title="View">

@@ -1716,7 +1716,8 @@ export default function App() {
               selected={selected}
               colorOf={geoColorOf}
               colorKey={`${geoSettings.colorBy}|${display.colorMode}|${topCountries.join(",")}`}
-              dimOthers={geoSettings.dimOthers}
+              others={geoSettings.others}
+              onOthers={(others) => setGeoSettings((prev) => ({ ...prev, others }))}
               lonRange={geoLon}
               onLonRange={setGeoLon}
               getTime={simNow}

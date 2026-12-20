@@ -81,8 +81,10 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
   time over a window around the clock (3–30 days back, 0–3 days ahead), coloured by drift:
   station-kept (|drift| ≤ 0.1°/day), drifting east or west. Hovering a trace names the object;
   clicking it adds it to the *objects of interest*, which are labelled on the globe with
-  their longitude (the others can be dimmed). Scroll to zoom in longitude, drag to pan; the
-  date strip on the left, the clock line or Shift + click/drag move the clock. Region presets
+  their longitude. The other objects can be shown, dimmed or hidden, in the plot and on the
+  globe alike (*Only of interest* in the plot's toolbar; *Fit* zooms the plot to the objects
+  of interest). Scroll to zoom in longitude, drag to pan; the date strip on the left, the
+  clock line or Shift + click/drag move the clock. Region presets
   (Europe & Africa, Indian Ocean, Asia & Pacific, Americas) set the plot's range, which is
   marked on the ring, and *Show these longitudes in 3D* points the camera at it.
 
