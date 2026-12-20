@@ -38,6 +38,13 @@ const ICONS: Record<ScenarioId, React.ReactNode> = {
       <circle cx="12.6" cy="11.4" r="2.2" />
     </svg>
   ),
+  // An object bursting into pieces
+  fragmentation: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="2.6" />
+      <path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3M6 6l2.1 2.1M15.9 15.9 18 18M18 6l-2.1 2.1M8.1 15.9 6 18" />
+    </svg>
+  ),
   // Ring around the Earth with a satellite
   geo: (
     <svg viewBox="0 0 24 24" aria-hidden="true">

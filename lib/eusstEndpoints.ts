@@ -22,6 +22,9 @@ const APPROVED_PATHS: RegExp[] = [
   /^\/api\/re\/event$/, // RE: re-entry events
   /^\/api\/re\/product$/, // RE: product history of an event (OData filter)
   /^\/api\/re\/product\/\d{1,12}$/, // RE: report PDF
+  /^\/api\/fg\/event$/, // FG: fragmentation events (latest product inline)
+  /^\/api\/fg\/product$/, // FG: products (reports) of all events
+  /^\/api\/fg\/product\/\d{1,12}$/, // FG: report PDF
   /^\/api\/ca\/lvsl\/event$/, // LvsL: events
   /^\/api\/ca\/lvsl\/event\/[A-Za-z0-9_-]{1,80}\/product$/, // LvsL: product history of an event
 ];
@@ -41,7 +44,7 @@ export function eusstApiUrl(pathAndQuery: string): string {
   const url = new URL(`${EUSST_API}${pathAndQuery}${sep}api-version=${EUSST_API_VERSION}`);
   if (url.origin !== EUSST_API || !isApprovedEusstPath(url.pathname)) {
     throw new EusstEndpointError(
-      `Blocked a request to EU SST ${url.pathname}: this site may call only the Re-entry and Large vs. Large endpoints its account is approved for`
+      `Blocked a request to EU SST ${url.pathname}: this site may call only the Re-entry, Fragmentation and Large vs. Large endpoints its account is approved for`
     );
   }
   return url.href;

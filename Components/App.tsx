@@ -48,7 +48,39 @@ import {
   secondaryHex,
 } from "@/lib/scenarios/conjunctionOverlay";
 import { DEFAULT_GEO_SETTINGS, DRIFT_HEX, GeoOverlay, GeoSettings, INTEREST_HEX, Waterfall } from "@/lib/scenarios/geoOverlay";
+import {
+  ANCHOR_MAX_KM,
+  BREAKUP_HEX,
+  DEFAULT_FRAG_SETTINGS,
+  FRAGMENT_HEX,
+  FragAnchor,
+  FragSettings,
+  FragmentationOverlay,
+  INTACT_HEX,
+  LONGER_HEX,
+  OTHER_HEX,
+  PARENT_HEX,
+  SAME_HEX,
+  SHORTER_HEX,
+  anchorFragments,
+  fmtShiftMin,
+  periodRampCss,
+} from "@/lib/scenarios/fragmentationOverlay";
 import { SCENARIOS, ScenarioId } from "@/lib/scenarios/types";
+import {
+  FragHistory,
+  FragSnapshotId,
+  FragStoreIndex,
+  ROLE_FRAGMENT,
+  ROLE_OTHER,
+  ROLE_PARENT,
+  availableSnapshots,
+  buildEventSet,
+  epochSpan,
+  fragEventName,
+  rolesFor,
+  snapshotLabel,
+} from "@/lib/fragmentation";
 import { DEFAULT_SENSOR, SensorConfig } from "@/lib/sensor";
 import { DEFAULT_REACH_VIEW, ReachScan, ReachView, reachConfig, startReachScan } from "@/lib/sensorReach";
 import { Legend, legendEntries } from "./Legend";
@@ -57,6 +89,8 @@ import { ObjectCard } from "./ObjectCard";
 import { ProfilePanel } from "./ProfilePanel";
 import { RicPlot, fmtKm, overallClosest } from "./RicPlot";
 import { WaterfallPlot, fmtLon } from "./WaterfallPlot";
+import { GabbardPlot, GabbardView } from "./GabbardPlot";
+import { DataSource, DataSources } from "./DataSources";
 import { RecordDialog } from "./RecordDialog";
 import { CaptureGuide } from "./CaptureGuide";
 import { ScenarioBar } from "./ScenarioBar";
@@ -66,6 +100,8 @@ import { ConjListMode, ConjunctionPanel, MatchedConjunction, keepConjunction } f
 import { CountryPanel } from "./panels/CountryPanel";
 import { DEFAULT_GEO_WINDOW, GeoPanel, GeoWindowSpec } from "./panels/GeoPanel";
 import { DataPanel } from "./panels/DataPanel";
+import { FragSetInfo, FragmentationPanel, ReplaySpan } from "./panels/FragmentationPanel";
+import { FragCloudPlot, FragPlotKind } from "./FragCloudPlot";
 import { DisplayPanel } from "./panels/DisplayPanel";
 import { ObjectsPanel } from "./panels/ObjectsPanel";
 import { DEFAULT_REENTRY_FILTERS, EusstState, ReentryFilters, ReentryPanel, eusstAgeTone, keepEvent } from "./panels/ReentryPanel";
@@ -94,6 +130,24 @@ const EMPTY_EUSST: EusstState = {
 };
 
 const CATALOG_OLD_MS = 3 * 86400e3; // warn when the element sets are older than this
+// Rows of the reach counts in a fragmentation event, by role (ROLE_OTHER, ROLE_PARENT, ROLE_FRAGMENT).
+const ROLE_GROUPS = ["Parent", "Fragments", "Other pieces"];
+const ROLE_GROUP_OF = [2, 0, 1];
+
+/** A fragmentation event's own objects, loaded for one snapshot (see lib/fragmentation.ts). */
+interface FragSetState {
+  key: string;
+  eventId: string;
+  catalog: Catalog;
+  propagator: Propagator;
+  roles: Uint8Array;
+  parents: number[];
+  info: FragSetInfo;
+  epochMs: number;
+  clockMs: number;
+  /** At the event: the fragments' shifts to the breakup point (see anchorFragments). */
+  anchor: FragAnchor | null;
+}
 const VIEW_KEY = "ssc-view-mode";
 /** "My objects" (Objects tab): NORAD ids, remembered in this browser. */
 const MY_OBJECTS_KEY = "ssc-my-objects";
@@ -137,7 +191,10 @@ export default function App() {
     phase: "loading",
     text: "Downloading the catalogue…",
   });
-  const [catalog, setCatalog] = React.useState<Catalog | null>(null);
+  // The main catalogue (Space-Track GP). In an event of the Fragmentations tab the engine
+  // shows that event's own objects instead: `catalog` below is whichever is on show.
+  const [mainCatalog, setMainCatalog] = React.useState<Catalog | null>(null);
+  const mainPropRef = React.useRef<Propagator | null>(null);
   const [snap, setSnap] = React.useState<EngineSnapshot | null>(null);
   const [scenario, setScenario] = React.useState<ScenarioId>("catalogue");
   const [tab, setTab] = React.useState<Tab>("objects");
@@ -239,6 +296,7 @@ export default function App() {
     reentry: "selected",
     conjunction: "scenario",
     geo: "selected",
+    fragmentation: "scenario",
   });
   const orbitMode = orbitModes[scenario];
   const setOrbitMode = React.useCallback((m: OrbitMode) => setOrbitModes((prev) => ({ ...prev, [scenario]: m })), [scenario]);
@@ -296,6 +354,34 @@ export default function App() {
   const [showWaterfall, setShowWaterfall] = React.useState(true);
   const savedRegimes = React.useRef<Filters["regimes"] | null>(null);
 
+  // Fragmentations scenario
+  const [fragStore, setFragStore] = React.useState<FragStoreIndex | null>(null);
+  const [fragEventId, setFragEventId] = React.useState<string | null>(null);
+  const [fragHistory, setFragHistory] = React.useState<{ eventId: string | null; loading: boolean; error: string | null; file: FragHistory | null }>({
+    eventId: null,
+    loading: false,
+    error: null,
+    file: null,
+  });
+  const [fragSnapshot, setFragSnapshot] = React.useState<FragSnapshotId>("event");
+  const [fragSet, setFragSet] = React.useState<FragSetState | null>(null);
+  const fragSetRef = React.useRef<FragSetState | null>(null);
+  fragSetRef.current = fragSet;
+  const [fragBuilding, setFragBuilding] = React.useState(false);
+  const [fragError, setFragError] = React.useState<string | null>(null);
+  const [fragSettings, setFragSettings] = React.useState<FragSettings>(DEFAULT_FRAG_SETTINGS);
+  const [fragOvState, setFragOvState] = React.useState<{ ov: FragmentationOverlay; cat: Catalog } | null>(null);
+  const [showGabbard, setShowGabbard] = React.useState(true);
+  // The fragmentation plot: the cloud around the parent, or the Gabbard diagram.
+  const [fragPlot, setFragPlot] = React.useState<FragPlotKind>("cloud");
+  const [gabbardView, setGabbardView] = React.useState<GabbardView>({ x: "period", elements: "osculating" });
+  /** Event propagators replaced by another: disposed once the engine no longer uses them. */
+  const retiredProps = React.useRef<Propagator[]>([]);
+  const eventActive = scenario === "fragmentation" && !!fragSet && fragSet.eventId === fragEventId && !!mainCatalog;
+  const catalog = eventActive ? fragSet!.catalog : mainCatalog;
+  // The overlay of the data set on show (one render late after a swap).
+  const fragOv = fragOvState && fragOvState.cat === catalog ? fragOvState.ov : null;
+
   // ---- Boot: viewer, catalogue, propagator --------------------------------
   React.useEffect(() => {
     const container = containerRef.current;
@@ -331,7 +417,8 @@ export default function App() {
         );
       }
       setRange([startMs - 3 * HOUR, startMs + 3 * HOUR]);
-      setCatalog(cat);
+      mainPropRef.current = propagator;
+      setMainCatalog(cat);
       setStatus({ phase: "ready", text: "" });
     })().catch((e) => {
       console.error(e);
@@ -342,6 +429,9 @@ export default function App() {
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      // The engine disposes the propagator it holds; the others are disposed here.
+      const held = engine.propagator;
+      for (const p of [mainPropRef.current, fragSetRef.current?.propagator, ...retiredProps.current]) if (p && p !== held) p.dispose();
       engine.destroy();
       engineRef.current = null;
     };
@@ -349,6 +439,71 @@ export default function App() {
 
   const engine = engineRef.current;
   const simNow = React.useCallback(() => engineRef.current?.simMs() ?? Date.now(), []);
+
+  // ---- Data set: the main catalogue, or a fragmentation event's own objects ----
+  // Swapped in the engine (its sensor simulation is kept per set). Entering an event stops the
+  // clock and puts it at the event; leaving it puts the clock and the time bar back as they were.
+  const engineData = React.useRef<Catalog | null>(null);
+  const fragReturn = React.useRef<{ ms: number; playing: boolean; range: [number, number] | null; inOut: [number | null, number | null]; loop: boolean } | null>(null);
+  const swapState = React.useRef({ selected, range, inOut, loop, sensorCfg, scenario });
+  swapState.current = { selected, range, inOut, loop, sensorCfg, scenario };
+  /** Set when an event's objects come on show: the camera goes to the breakup point. */
+  const fragEntered = React.useRef(false);
+  React.useEffect(() => {
+    if (!engine || !catalog || engineData.current === catalog) return;
+    const prev = engineData.current;
+    engineData.current = catalog;
+    if (!prev) return; // the boot installed the main catalogue
+    const toMain = catalog === mainCatalog;
+    const set = fragSetRef.current;
+    const prop = toMain ? mainPropRef.current : set?.propagator;
+    if (!prop || (!toMain && !set)) return;
+    const st = swapState.current;
+    // Back to the list of events: no selection (clicking a parent there opens its event).
+    const selNorad = st.selected !== null && !(toMain && st.scenario === "fragmentation") ? prev.objects[st.selected]?.norad : undefined;
+    let back: typeof fragReturn.current = null;
+    if (!toMain) {
+      if (prev === mainCatalog) {
+        fragReturn.current = { ms: engine.simMs(), playing: engine.viewer.clock.shouldAnimate, range: st.range, inOut: st.inOut, loop: st.loop };
+      }
+      engine.setPlaying(false);
+    } else {
+      back = fragReturn.current;
+      fragReturn.current = null;
+    }
+    engine.setData(catalog, prop, st.sensorCfg, toMain ? (back?.ms ?? engine.simMs()) : set!.clockMs);
+    const mapped = selNorad !== undefined ? (catalog.objects.find((o) => o.norad === selNorad)?.index ?? null) : null;
+    const sel = mapped ?? (!toMain ? (set!.parents[0] ?? null) : null);
+    engine.select(sel);
+    setSelected(sel);
+    setHover(null);
+    setFollow(false);
+    if (!toMain) {
+      fragEntered.current = true;
+      const c = set!.clockMs;
+      const E = set!.epochMs;
+      setRange(set!.info.snapshot === "event" ? [E - 2 * HOUR, E + 24 * HOUR] : [c - 6 * HOUR, c + 6 * HOUR]);
+      setInOut([null, null]);
+      setLoop(false);
+    } else if (back) {
+      if (back.range) setRange(back.range);
+      setInOut(back.inOut);
+      setLoop(back.loop);
+      if (back.playing) engine.setPlaying(true);
+    }
+  }, [engine, catalog, mainCatalog]);
+  // Event propagators that were replaced: disposed once the engine has let go of them.
+  // (After a pause: the engine's loop may still be finishing a step with the old one.)
+  React.useEffect(() => {
+    const held = engine?.propagator;
+    retiredProps.current = retiredProps.current.filter((p) => {
+      if (p === held) return true;
+      window.setTimeout(() => {
+        if (engineRef.current?.propagator !== p) p.dispose();
+      }, 3000);
+      return false;
+    });
+  }, [engine, catalog, fragSet]);
   const objects = React.useMemo(() => catalog?.objects ?? [], [catalog]);
   const countries = React.useMemo(() => (catalog ? countCountries(catalog.objects) : []), [catalog]);
   const topCountries = React.useMemo(() => countries.slice(0, 10).map((c) => c.code), [countries]);
@@ -410,11 +565,11 @@ export default function App() {
       });
   }, [engine, catalog, reachKey, reachView.criterion, reachView.hours, reachStartMs, sensorCfg]);
   React.useEffect(() => {
-    if (!reachKey || scenario !== "sensor" || !engine || !catalog) return;
+    if (!reachKey || !(scenario === "sensor" || (scenario === "fragmentation" && eventActive)) || !engine || !catalog) return;
     if (reachScan && reachScan.key === reachKey) return;
     const id = window.setTimeout(startReach, 400);
     return () => window.clearTimeout(id);
-  }, [reachKey, scenario, engine, catalog, reachScan, startReach]);
+  }, [reachKey, scenario, eventActive, engine, catalog, reachScan, startReach]);
   // Turned off: stop a scan in progress (a finished one is kept).
   React.useEffect(() => {
     if (reachOn) return;
@@ -438,8 +593,9 @@ export default function App() {
     reachReturn.current = { playing: engine.viewer.clock.shouldAnimate, ms };
     engine.setPlaying(false);
     setReachStartMs(Math.round(ms));
+    if (scenario === "fragmentation") setReachView((v) => (v.criterion === "observed" ? { ...v, criterion: "model" } : v));
     setReachOn(true);
-  }, [engine]);
+  }, [engine, scenario]);
   const closeReach = React.useCallback(() => {
     setReachOn(false);
     const back = reachReturn.current;
@@ -456,19 +612,25 @@ export default function App() {
   // "Detected": the simulation's flags, which do not change while the clock is stopped.
   const reachFlags = reachView.criterion === "observed" ? (engine?.sensor?.observed ?? null) : (reachScan?.scan.flags ?? null);
   const reachLive = reachView.criterion !== "observed" && !!reachScan && !reachScan.done;
+  // A fragmentation event's "All orbits" uses the same batched orbits, in the dots' colours.
+  const fragAllOrbits = scenario === "fragmentation" && eventActive && fragSettings.allOrbits && !reachOn;
   React.useEffect(() => {
-    engine?.setReach({ enabled: reachOn, flags: reachFlags, live: reachLive, onlyReachable: reachView.onlyReachable, opacity: reachView.opacity });
-  }, [engine, reachOn, reachFlags, reachLive, reachView.onlyReachable, reachView.opacity]);
+    if (fragAllOrbits) engine?.setReach({ enabled: true, flags: null, live: false, onlyReachable: false, opacity: fragSettings.orbitOpacity, colorBy: "dots" });
+    else engine?.setReach({ enabled: reachOn, flags: reachFlags, live: reachLive, onlyReachable: reachView.onlyReachable, opacity: reachView.opacity, colorBy: "reach" });
+  }, [engine, reachOn, reachFlags, reachLive, reachView.onlyReachable, reachView.opacity, fragAllOrbits, fragSettings.orbitOpacity]);
   // Counts for the panel: refreshed with the snapshot while the flags fill in.
   const reachTick = reachOn && reachLive ? Math.floor((snap?.simMs ?? 0) / 1000) + (snap?.sensor.observed ?? 0) + (snap?.scanning ?? 0) : 0;
   const reachStats = React.useMemo(() => {
     if (!reachOn || !catalog || !filterResult) return null;
     const flags = reachFlags && reachFlags.length === catalog.objects.length ? reachFlags : null;
-    const rows = REGIMES.map((label) => ({ label: label as string, inReach: 0, total: 0 }));
+    // In a fragmentation event: per role (parent, fragments, other pieces) instead of per regime.
+    const roles = eventActive && fragSet && fragSet.roles.length === catalog.objects.length ? fragSet.roles : null;
+    const groups = roles ? ROLE_GROUPS : (REGIMES as readonly string[]);
+    const rows = groups.map((label) => ({ label, inReach: 0, total: 0 }));
     const row = new Map(rows.map((r) => [r.label, r]));
     let inReach = 0;
     for (const i of filterResult.indices) {
-      const r = row.get(catalog.objects[i].regime);
+      const r = row.get(roles ? ROLE_GROUPS[ROLE_GROUP_OF[roles[i]]] : catalog.objects[i].regime);
       const hit = flags ? flags[i] === 1 : false;
       if (hit) inReach++;
       if (r) {
@@ -479,7 +641,7 @@ export default function App() {
     return { total: filterResult.indices.length, inReach, rows };
     // reachTick: the flags change in place while a scan runs
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reachOn, catalog, filterResult, reachFlags, reachScan?.done, reachTick]);
+  }, [reachOn, catalog, filterResult, reachFlags, reachScan?.done, reachTick, eventActive, fragSet]);
   // Legend of the reach screen (orbits and dots share the colours), on screen and in screenshots.
   const reachLegend: LegendEntry[] = [
     { color: REACH_IN_HEX, label: reachView.criterion === "for" ? "Could see" : reachView.criterion === "model" ? "Could detect" : "Detected" },
@@ -512,6 +674,7 @@ export default function App() {
       savedRegimes.current = filters.regimes;
       setFilters((f) => ({ ...f, regimes: ["GEO"] }));
     }
+    if (id === "fragmentation") setTab("scenario");
     if (id === "conjunction" && conjSetup.window[1] <= conjSetup.window[0]) {
       const t = engine?.simMs() ?? Date.now();
       setConjSetup((c) => ({ ...c, window: [t - 1800e3, t + 23.5 * 3600e3] }));
@@ -566,8 +729,8 @@ export default function App() {
     }
   }, []);
   React.useEffect(() => {
-    if (catalog) void loadEusst();
-  }, [catalog, loadEusst]);
+    if (mainCatalog) void loadEusst();
+  }, [mainCatalog, loadEusst]);
 
   // ---- Country overlay -------------------------------------------------------
   const countrySettingsRef = React.useRef(countrySettings);
@@ -843,6 +1006,259 @@ export default function App() {
   );
   const toggleInterest = (i: number) => setGeoInterest((l) => (l.includes(i) ? l.filter((x) => x !== i) : [...l, i]));
 
+  // ---- Fragmentations -------------------------------------------------------------
+  // The list comes with the EU SST data. Choosing an event loads its objects: from the
+  // Space-Track history stored for it (element sets at the time of the event), else from
+  // today's catalogue (the pieces still in orbit), and the engine shows them instead of the
+  // catalogue (see "Data set" above).
+  const fragEvents = React.useMemo(() => eusst.dataset?.fg ?? [], [eusst.dataset]);
+  const fragEvent = fragEventId ? (fragEvents.find((e) => e.eventId === fragEventId) ?? null) : null;
+  const loadFragStore = React.useCallback(async () => {
+    try {
+      const res = await fetch("/api/frag-data", { cache: "no-store" });
+      const j = await res.json();
+      if (res.ok && j.success) setFragStore({ history: j.history ?? [], pdfs: j.pdfs ?? [] });
+    } catch {
+      // the list shows without the "stored" marks
+    }
+  }, []);
+  React.useEffect(() => {
+    if (scenario === "fragmentation" && !fragStore) void loadFragStore();
+  }, [scenario, fragStore, loadFragStore]);
+
+  const loadFragHistory = React.useCallback(async (eventId: string) => {
+    setFragHistory({ eventId, loading: true, error: null, file: null });
+    try {
+      const res = await fetch(`/api/frag-data?eventId=${encodeURIComponent(eventId)}`, { cache: "no-store" });
+      const j = await res.json();
+      if (!res.ok || !j.success) throw new Error(j.message || `HTTP ${res.status}`);
+      setFragHistory((h) => (h.eventId === eventId ? { eventId, loading: false, error: null, file: j.history ?? null } : h));
+    } catch (e) {
+      const text = `Could not load the stored orbits: ${e instanceof Error ? e.message : String(e)}`;
+      setFragHistory((h) => (h.eventId === eventId ? { eventId, loading: false, error: text, file: null } : h));
+    }
+  }, []);
+  React.useEffect(() => {
+    if (fragEventId) void loadFragHistory(fragEventId);
+    else setFragHistory({ eventId: null, loading: false, error: null, file: null });
+  }, [fragEventId, loadFragHistory]);
+
+  const fragFile = fragHistory.eventId === fragEventId ? fragHistory.file : null;
+  const fragSnaps = availableSnapshots(fragFile);
+  const fragSnap: FragSnapshotId = fragSnaps.includes(fragSnapshot) ? fragSnapshot : fragSnaps[0];
+
+  // Builds the event's data set (and its propagator) for the chosen snapshot.
+  React.useEffect(() => {
+    if (scenario !== "fragmentation" || !fragEvent || !mainCatalog || fragHistory.loading || fragHistory.eventId !== fragEvent.eventId) return;
+    const file = fragHistory.file;
+    const key = `${fragEvent.eventId}|${fragSnap}|${file?.downloaded ?? "today"}`;
+    if (fragSetRef.current?.key === key) return;
+    let cancelled = false;
+    setFragBuilding(true);
+    setFragError(null);
+    (async () => {
+      const draft = buildEventSet(fragEvent, file, mainCatalog.objects, fragSnap);
+      if (!draft.catalog.objects.length) {
+        throw new Error(
+          file
+            ? "No element sets for this snapshot."
+            : "None of this event's objects is in today's catalogue (all decayed?): download the orbits at the time of the event from Space-Track."
+        );
+      }
+      // Always the CPU's f64 SGP4: the GPU kernels compute in f32, which at weeks from the element sets
+      // (the fragments' first sets are days to weeks after the event) quantises time to about 0.2 s, a
+      // kilometre or two along the orbit: as large as the whole cloud in its first hour. Event sets are small.
+      const { propagator, kept } = await Propagator.create(draft.catalog.objects, "cpu");
+      if (cancelled) {
+        propagator.dispose();
+        return;
+      }
+      const cat = subsetCatalog(draft.catalog, (o) => kept[o.index] === 1);
+      const roles = rolesFor(cat, draft.roleOf);
+      // At the event: each fragment's shift along its orbit to the breakup point. A piece whose
+      // orbit never comes near it is not from this breakup (older debris of the launch): it is
+      // counted with the other pieces, in the later snapshots too.
+      const parent0 = roles.indexOf(ROLE_PARENT);
+      const histKey = file ? `${fragEvent.eventId}|${file.downloaded}` : null;
+      let anchor: FragAnchor | null = null;
+      if (draft.snapshot === "event" && parent0 >= 0) {
+        anchor = anchorFragments(propagator, cat.objects, roles, parent0, fragEvent.epochMs);
+        if (anchor && histKey) fragRejected.current = { key: histKey, norads: new Set(anchor.rejected.map((i) => cat.objects[i].norad)) };
+      }
+      const rejectedNorads = histKey && fragRejected.current?.key === histKey ? fragRejected.current.norads : null;
+      let reclassified = 0;
+      if (rejectedNorads) {
+        cat.objects.forEach((o, i) => {
+          if (roles[i] === ROLE_FRAGMENT && rejectedNorads.has(o.norad)) {
+            roles[i] = ROLE_OTHER;
+            reclassified++;
+          }
+        });
+      }
+      const count = [0, 0, 0];
+      const parents: number[] = [];
+      roles.forEach((r, i) => {
+        count[r]++;
+        if (r === ROLE_PARENT) parents.push(i);
+      });
+      const prev = fragSetRef.current;
+      if (prev) retiredProps.current.push(prev.propagator);
+      setFragSet({
+        key,
+        eventId: fragEvent.eventId,
+        catalog: cat,
+        propagator,
+        roles,
+        parents,
+        epochMs: fragEvent.epochMs,
+        clockMs: draft.clockMs,
+        anchor,
+        info: {
+          snapshot: draft.snapshot,
+          source: draft.source,
+          parents: count[ROLE_PARENT],
+          fragments: count[ROLE_FRAGMENT],
+          other: count[ROLE_OTHER],
+          noOrbit: draft.noOrbit + (draft.catalog.objects.length - cat.objects.length),
+          fromToday: draft.fromToday,
+          span: epochSpan(cat),
+          anchor: anchor && anchor.indices.length ? { anchored: anchor.indices.length, maxShiftMin: anchor.maxShiftMin, medianShiftMin: anchor.medianShiftMin, medianResidualKm: anchor.medianResidualKm } : null,
+          reclassified,
+          anchorMaxKm: ANCHOR_MAX_KM,
+        },
+      });
+    })()
+      .catch((e) => {
+        if (!cancelled) setFragError(`Could not load the event's objects: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setFragBuilding(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scenario, fragEvent, mainCatalog, fragHistory, fragSnap]);
+  // Back to the list: the event's objects are let go.
+  React.useEffect(() => {
+    if (fragEventId !== null || !fragSetRef.current) return;
+    retiredProps.current.push(fragSetRef.current.propagator);
+    setFragSet(null);
+  }, [fragEventId]);
+
+  const fragSettingsRef = React.useRef(fragSettings);
+  fragSettingsRef.current = fragSettings;
+  // Pieces of a stored history found not to come from its breakup (NORAD numbers), by history.
+  const fragRejected = React.useRef<{ key: string; norads: Set<number> } | null>(null);
+  React.useEffect(() => {
+    if (!engine || !catalog || scenario !== "fragmentation") return;
+    const ov = new FragmentationOverlay(engine, fragSettingsRef.current);
+    engine.setOverlay(ov);
+    setFragOvState({ ov, cat: catalog });
+    return () => {
+      if (engine.currentOverlay === ov) engine.setOverlay(null);
+      setFragOvState(null);
+    };
+  }, [engine, catalog, scenario]);
+  // The list: the parents of the events that are still in today's catalogue stand out.
+  const fragParentsInMain = React.useMemo(() => {
+    if (!mainCatalog) return [];
+    const byNorad = new Map(mainCatalog.objects.map((o) => [o.norad, o.index]));
+    const out: number[] = [];
+    for (const e of fragEvents) {
+      for (const p of e.parents) {
+        const i = p.norad !== null ? byNorad.get(p.norad) : undefined;
+        if (i !== undefined) out.push(i);
+      }
+    }
+    return out;
+  }, [mainCatalog, fragEvents]);
+  React.useEffect(() => {
+    if (!fragOv) return;
+    if (eventActive && fragSet) {
+      fragOv.setEvent(fragSet.roles, fragSet.epochMs, fragSet.info.snapshot === "event", fragSet.anchor);
+      if (fragEntered.current) {
+        // The camera: on the breakup point at the event, else on the parent (or the cloud).
+        fragEntered.current = false;
+        const flat = engineRef.current?.currentViewMode === "2d";
+        let tries = 0;
+        const go = () => {
+          const e = engineRef.current;
+          if (!e || e.currentOverlay !== fragOv) return;
+          // The parent's position comes with the first propagation of the new data set.
+          if (!fragOv.breakup && !e.ready && tries++ < 20) return void window.setTimeout(go, 200);
+          if (fragOv.breakup) fragOv.flyToBreakup(flat);
+          else e.flyToSelected();
+        };
+        window.setTimeout(go, 150);
+      }
+    } else fragOv.setOverview(fragParentsInMain);
+  }, [fragOv, eventActive, fragSet, fragParentsInMain]);
+  const fragAtEvent = eventActive && fragSet?.info.snapshot === "event";
+  React.useEffect(() => {
+    fragOv?.setSettings({ ...fragSettings, showBreakup: fragSettings.showBreakup && fragAtEvent });
+  }, [fragOv, fragSettings, fragAtEvent]);
+  React.useEffect(() => fragOv?.setReachMode(reachOn), [fragOv, reachOn]);
+
+  // The list: clicking a highlighted parent on the globe opens its event.
+  React.useEffect(() => {
+    if (scenario !== "fragmentation" || fragEventId || selected === null || !mainCatalog || catalog !== mainCatalog) return;
+    const norad = mainCatalog.objects[selected]?.norad;
+    const ev = fragEvents.filter((e) => e.parents.some((p) => p.norad === norad)).sort((a, b) => b.epochMs - a.epochMs)[0];
+    if (ev) setFragEventId(ev.eventId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, scenario]);
+
+  const selectFragEvent = (id: string | null) => {
+    if (id === fragEventId) return;
+    if (reachOn) closeReach();
+    setFragEventId(id);
+    setFragSnapshot("event");
+    setFragError(null);
+  };
+  // Replays and "go to the event" need the element sets at the event: run once they are loaded.
+  const fragPending = React.useRef<ReplaySpan | "goto" | null>(null);
+  const runFragAction = React.useCallback(
+    (action: ReplaySpan | "goto") => {
+      const set = fragSetRef.current;
+      if (!engine || !set) return;
+      const E = set.epochMs;
+      const parent = set.parents[0];
+      if (parent !== undefined) setSelected(parent);
+      if (action === "goto") {
+        engine.setPlaying(false);
+        setLoop(false);
+        setInOut([null, null]);
+        setRange([E - 2 * HOUR, E + 24 * HOUR]);
+        engine.setTime(E);
+        return;
+      }
+      const periodMs = parent !== undefined ? set.catalog.objects[parent].periodMin * 60e3 : 0;
+      const len = action === "orbit" ? Math.max(30 * 60e3, (Number.isFinite(periodMs) ? periodMs : 100 * 60e3) * 1.2) : action === "day" ? 86400e3 : 7 * 86400e3;
+      const t0 = E - 10 * 60e3;
+      const t1 = E + len;
+      fitTo(t0, t1);
+      setInOut([t0, t1]);
+      setLoop(true);
+      engine.setTime(t0);
+      // In about half a minute: the speed step nearest (on a log scale) to that.
+      const target = (t1 - t0) / 30000;
+      engine.setMultiplier(SPEEDS.reduce((b, v) => (Math.abs(Math.log(v / target)) < Math.abs(Math.log(b / target)) ? v : b), SPEEDS[0]));
+      engine.setPlaying(true);
+    },
+    [engine, fitTo]
+  );
+  const fragAction = (action: ReplaySpan | "goto") => {
+    if (fragAtEvent) return runFragAction(action);
+    fragPending.current = action;
+    setFragSnapshot("event");
+  };
+  React.useEffect(() => {
+    if (!fragPending.current || !fragAtEvent) return;
+    const a = fragPending.current;
+    fragPending.current = null;
+    runFragAction(a);
+  }, [fragAtEvent, fragSet, runFragAction]);
+
   // ---- Time ------------------------------------------------------------------
   const play = React.useCallback(
     (dir: 1 | -1) => {
@@ -878,9 +1294,13 @@ export default function App() {
     if (scenario === "country" && scanResult) return fitTo(scanResult.range[0], scanResult.range[1]);
     if (scenario === "conjunction" && conjSetup.window[1] > conjSetup.window[0]) return fitTo(conjSetup.window[0], conjSetup.window[1]);
     if (scenario === "geo" && geoFor) return fitTo(geoFor[0], geoFor[1]);
+    if (scenario === "fragmentation" && fragEvent) {
+      const E = fragEvent.epochMs;
+      return Math.abs(t - E) < 7 * 86400e3 ? fitTo(Math.min(t, E - HOUR), Math.max(t, E + 12 * HOUR)) : setRange([t - 6 * HOUR, t + 6 * HOUR]);
+    }
     if (scenario === "sensor" && snap?.sensor.startedMs) return fitTo(snap.sensor.startedMs, Math.max(t, snap.sensor.startedMs + HOUR));
     setRange([t - 3 * HOUR, t + 3 * HOUR]);
-  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor]);
+  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor, fragEvent]);
 
   const focusEvent = (e: ReentryEvent) => {
     if (!engine) return;
@@ -1077,6 +1497,55 @@ export default function App() {
         },
       ];
     }
+    if (scenario === "fragmentation" && fragEvent) {
+      const E = fragEvent.epochMs;
+      const rows: TimeTrack[] = [
+        {
+          id: "event",
+          label: "Fragmentation",
+          sublabel: `${fragEventName(fragEvent)} · EU SST`,
+          color: BREAKUP_HEX,
+          items: [{ key: "E", start: E - 5 * 60e3, end: E + 5 * 60e3, peak: E, color: BREAKUP_HEX, title: `Event epoch (EU SST): ${fmtUtc(E)} (double-click to jump)` }],
+        },
+      ];
+      if (eventActive && fragSet) {
+        const [a, b] = fragSet.info.span;
+        rows.push({
+          id: "sets",
+          label: "Element sets",
+          sublabel: `${snapshotLabel(fragSet.info.snapshot)} · Space-Track`,
+          color: FRAGMENT_HEX,
+          items: [
+            {
+              key: "sets",
+              start: a,
+              end: Math.max(b, a + 10 * 60e3),
+              color: FRAGMENT_HEX,
+              faint: true,
+              title: `Epochs of the element sets on show: ${fmtUtc(a, false)} – ${fmtUtc(b, false)}. Positions are most accurate near them.`,
+            },
+          ],
+        });
+      }
+      const reports = fragEvent.products.filter((r) => r.publishMs);
+      if (reports.length) {
+        rows.push({
+          id: "reports",
+          label: "EU SST reports",
+          sublabel: `${reports.length} published`,
+          color: OTHER_HEX,
+          items: reports.map((r) => ({
+            key: String(r.id),
+            start: r.publishMs! - 30 * 60e3,
+            end: r.publishMs! + 30 * 60e3,
+            peak: r.publishMs!,
+            color: OTHER_HEX,
+            title: `${r.type ? `${r.type[0]}${r.type.slice(1).toLowerCase()}-term report` : "Report"} published ${fmtUtc(r.publishMs!, false)}${r.fragments !== null ? `: ${r.fragments} fragments` : ""}`,
+          })),
+        });
+      }
+      return rows;
+    }
     if (scenario === "sensor" && engine?.sensor && range) {
       const ground = engine.sensor.ground;
       const limit = sensorCfg.maxSunElevationDeg * DEG;
@@ -1108,7 +1577,7 @@ export default function App() {
     }
     return [];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf]);
+  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf, fragEvent, eventActive, fragSet]);
 
   const tracksTitle =
     scenario === "reentry"
@@ -1123,7 +1592,9 @@ export default function App() {
             ? "Close approaches to the primary · EU SST conjunctions"
             : scenario === "geo"
               ? "GEO"
-              : undefined;
+              : scenario === "fragmentation"
+                ? "Fragmentation (EU SST) · element sets (Space-Track)"
+                : undefined;
 
   // ---- Legend and capture caption -----------------------------------------------
   const scenarioLegend = React.useMemo<LegendEntry[] | null>(() => {
@@ -1158,8 +1629,29 @@ export default function App() {
       if (geoInterest.length) out.push({ color: INTEREST_HEX, label: "Objects of interest (labelled)" });
       return out;
     }
+    if (scenario === "fragmentation") {
+      if (!eventActive || !fragSet) {
+        return [
+          { color: PARENT_HEX, label: "Parents of EU SST fragmentations (in orbit)" },
+          { color: OTHER_HEX, label: "Other objects (dimmed)" },
+        ];
+      }
+      // The colours change at the breakup: the parent's before and after, the fragments from it on.
+      const parent = fragSet.parents[0] !== undefined ? objects[fragSet.parents[0]]?.name : null;
+      const out: LegendEntry[] = parent
+        ? [
+            { color: INTACT_HEX, label: `${parent} before the breakup` },
+            { color: PARENT_HEX, label: `${parent} after it (parent)` },
+          ]
+        : [];
+      // (By period: the gradient below the legend, and in screenshots.)
+      if (fragSettings.colorBy === "role") out.push({ color: FRAGMENT_HEX, label: "Fragments (white-hot at the breakup)" });
+      if (fragSettings.others !== "hide" && fragSet.info.other) out.push({ color: OTHER_HEX, label: "Other pieces of the launch (dimmed after it)" });
+      if (fragSettings.showBreakup && fragAtEvent) out.push({ color: BREAKUP_HEX, label: "Breakup point" });
+      return out;
+    }
     return null;
-  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch, conjSetup, objects, geoSettings.colorBy, geoInterest.length, display.colorMode, topCountries]);
+  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch, conjSetup, objects, geoSettings.colorBy, geoInterest.length, display.colorMode, topCountries, eventActive, fragSet, fragSettings, fragAtEvent]);
 
   const captureSpec = (): OverlaySpec => {
     const t = SCENARIOS.find((s) => s.id === scenario)!;
@@ -1170,11 +1662,11 @@ export default function App() {
     if (scenario === "catalogue") {
       title = "Space object catalogue";
       subtitle = `${fmtInt(snap?.shown ?? 0)} objects · orbital data: Space-Track.org`;
-    } else if (scenario === "sensor" && reachOn) {
+    } else if ((scenario === "sensor" || scenario === "fragmentation") && reachOn) {
       const crit = reachView.criterion;
       const days = reachView.hours >= 48 ? `${Math.round(reachView.hours / 24)} days` : `${reachView.hours} h`;
       const counts = reachStats ? `${fmtInt(reachStats.inReach)} of ${fmtInt(reachStats.total)} objects` : "Objects";
-      title = "Sensor reach · Utsteinen, Antarctica";
+      title = scenario === "fragmentation" && fragEvent ? `Sensor reach · Utsteinen · ${fragEventName(fragEvent)}` : "Sensor reach · Utsteinen, Antarctica";
       subtitle =
         crit === "observed"
           ? `${counts} detected by the simulation up to ${fmtUtc(reachStartMs, false)} · orbital data: Space-Track.org`
@@ -1208,6 +1700,18 @@ export default function App() {
     } else if (scenario === "geo") {
       title = "GEO belt";
       subtitle = `${fmtInt(snap?.shown ?? 0)} objects · ${fmtLon(geoLon[0])} – ${fmtLon(geoLon[1])} · orbital data: Space-Track.org`;
+    } else if (scenario === "fragmentation") {
+      if (fragEvent && eventActive && fragSet) {
+        const i = fragSet.info;
+        title = `Fragmentation · ${fragEventName(fragEvent)}`;
+        subtitle = `${fragEvent.parents[0]?.cospar ?? ""} · event ${fmtUtc(fragEvent.epochMs, false)} · ${fmtInt(i.fragments)} fragments${
+          fragEvent.fragments !== null ? ` (EU SST: ${fmtInt(fragEvent.fragments)})` : ""
+        } · ${i.source === "history" ? `element sets ${snapshotLabel(i.snapshot).toLowerCase()}` : "today's element sets"}: Space-Track.org · event: EU SST`;
+        if (fragSettings.colorBy === "period") gradient = { css: [SHORTER_HEX, SAME_HEX, LONGER_HEX], from: "shorter", to: "longer", label: "fragment period vs. parent" };
+      } else {
+        title = "Fragmentation events";
+        subtitle = `${fmtInt(fragEvents.length)} events · data: EU SST · orbital data: Space-Track.org`;
+      }
     }
     return { enabled: true, title, subtitle, legend, gradient };
   };
@@ -1242,7 +1746,7 @@ export default function App() {
   };
 
   // ---- Keyboard ------------------------------------------------------------------
-  const reachScreen = scenario === "sensor" && reachOn;
+  const reachScreen = (scenario === "sensor" || (scenario === "fragmentation" && eventActive)) && reachOn;
   const keyState = React.useRef({ movieOpen, busy, play, reachScreen });
   keyState.current = { movieOpen, busy, play, reachScreen };
   React.useEffect(() => {
@@ -1319,9 +1823,71 @@ export default function App() {
   const profileShown = scenario === "country" && !!countryOv && showProfile && !flat;
   const ricShown = scenario === "conjunction" && !!conjOv && showRic && conjSetup.primary !== null;
   const waterfallShown = scenario === "geo" && !!geoOv && showWaterfall;
-  const plotShown = ricShown || waterfallShown;
-  const catalogAgeMs = catalog ? nowMin * 60000 - catalog.medianEpochMs : 0;
+  const gabbardShown = scenario === "fragmentation" && eventActive && !!fragOv && showGabbard && !reachOn;
+  const plotShown = ricShown || waterfallShown || gabbardShown;
+  // The main catalogue's age (an event's element sets are meant to be old).
+  const catalogAgeMs = mainCatalog && !eventActive ? nowMin * 60000 - mainCatalog.medianEpochMs : 0;
   const eusstTone = eusstAgeTone(eusst.dataset, nowMin * 60000);
+
+  // Where the data on screen comes from, and how old it is (bottom left, every screen).
+  const dataSources: DataSource[] = [];
+  const eusstMs = eusst.dataset ? Date.parse(eusst.dataset.generated) : null;
+  if (scenario === "fragmentation" && eventActive && fragSet) {
+    const i = fragSet.info;
+    if (i.source === "history" && fragFile) {
+      dataSources.push({
+        key: "orbits",
+        label: "Orbits",
+        value: `Space-Track element-set history, ${snapshotLabel(i.snapshot).toLowerCase()}`,
+        short: "Space-Track history",
+        timeMs: Date.parse(fragFile.downloaded),
+        detail: `Element sets from ${fmtUtc(i.span[0], false)} to ${fmtUtc(i.span[1], false)}; the age is that of the download, stored on this site.${
+          i.fromToday ? ` ${fmtInt(i.fromToday)} fragments catalogued later use today's element sets.` : ""
+        }${
+          i.anchor && fragSettings.anchor
+            ? ` Model: near the event, ${fmtInt(i.anchor.anchored)} fragments are shifted along their own orbits (up to ${fmtShiftMin(i.anchor.maxShiftMin)}) to start at the breakup point.`
+            : ""
+        }`,
+      });
+    } else {
+      dataSources.push({
+        key: "orbits",
+        label: "Orbits",
+        value: "Today's Space-Track catalogue (fallback: not the orbits at the time of the event)",
+        short: "Space-Track today (fallback)",
+        timeMs: mainCatalog?.generated ? Date.parse(mainCatalog.generated) : null,
+        detail: "Download the event's element-set history from Space-Track in the Fragmentations tab for the orbits as they were.",
+        tone: "warn",
+      });
+    }
+  } else if (mainCatalog) {
+    dataSources.push({
+      key: "orbits",
+      label: "Orbits",
+      value: "Space-Track GP catalogue",
+      short: "Space-Track",
+      timeMs: mainCatalog.medianEpochMs,
+      detail: `${fmtInt(mainCatalog.objects.length)} objects${mainCatalog.generated ? `, downloaded ${fmtUtc(Date.parse(mainCatalog.generated), false)}` : ""}. The age is that of the median element-set epoch.`,
+      tone: catalogAgeMs > CATALOG_OLD_MS ? "warn" : "ok",
+    });
+  }
+  if (scenario === "reentry" || scenario === "conjunction" || scenario === "fragmentation") {
+    const what = scenario === "reentry" ? "Re-entry predictions" : scenario === "conjunction" ? "Large vs. Large conjunctions" : "Fragmentation events";
+    const service = scenario === "reentry" ? "EU SST Re-entry service" : scenario === "conjunction" ? "EU SST Large vs. Large service" : "EU SST Fragmentation service";
+    dataSources.push({
+      key: "eusst",
+      label: what,
+      value: service,
+      short: "EU SST",
+      timeMs: eusstMs,
+      detail: eusst.dataset ? "Stored on this site; the age is that of the last EU SST update." : "Not loaded.",
+      tone: !eusst.dataset ? "bad" : eusstTone,
+    });
+  }
+  if (scenario === "country" || scenario === "reentry") dataSources.push({ key: "borders", label: "Borders", value: "Natural Earth 1:10m (simplified)", short: "Natural Earth" });
+  if (scenario === "sensor" || reachScreen) {
+    dataSources.push({ key: "sensor", label: "Sensor", value: "Simulated optical sensor at Utsteinen (a model, not real observations)", short: "Sensor model" });
+  }
 
   frameScenario.current = () => {
     if (!engine) return;
@@ -1330,6 +1896,7 @@ export default function App() {
     else if (scenario === "reentry" && selectedMatch) reentryOv?.flyToSelected();
     else if (scenario === "conjunction" && conjSetup.primary !== null) conjOv?.flyToPrimary();
     else if (scenario === "geo") geoOv?.flyToLonRange(geoLon, flat);
+    else if (scenario === "fragmentation" && fragAtEvent && fragOv?.breakup) fragOv.flyToBreakup(flat);
     else engine.flyHome();
   };
 
@@ -1342,7 +1909,9 @@ export default function App() {
           ? { icon: "target" as const, title: "Fly to the primary", onClick: () => conjOv?.flyToPrimary(), disabled: conjSetup.primary === null }
           : scenario === "geo"
             ? { icon: "target" as const, title: "Show the plot's longitudes of the GEO belt", onClick: () => geoOv?.flyToLonRange(geoLon, flat) }
-            : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
+            : scenario === "fragmentation"
+              ? { icon: "target" as const, title: "View the breakup point", onClick: () => fragOv?.flyToBreakup(flat), disabled: !fragAtEvent || !fragOv?.breakup }
+              : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
 
   return (
     <div className={`app${movieOpen ? " app--framing" : ""}${plotShown ? " app--plot" : ""}`}>
@@ -1412,12 +1981,12 @@ export default function App() {
                       type="button"
                       className="sidebar__status-warn"
                       onClick={() => setTab("data")}
-                      title={`The median element set epoch is ${fmtUtc(catalog.medianEpochMs, false)}: positions get less accurate with age. Update the catalogue in the Data tab.`}
+                      title={`The median element set epoch is ${fmtUtc(mainCatalog?.medianEpochMs ?? 0, false)}: positions get less accurate with age. Update the catalogue in the Data tab.`}
                     >
                       ⚠ elements {fmtDuration(catalogAgeMs)} old
                     </button>
                   )}
-                  {(scenario === "reentry" || scenario === "conjunction") && eusst.dataset && eusstTone !== "ok" && (
+                  {(scenario === "reentry" || scenario === "conjunction" || scenario === "fragmentation") && eusst.dataset && eusstTone !== "ok" && (
                     <button
                       type="button"
                       className={`sidebar__status-warn${eusstTone === "bad" ? " is-bad" : ""}`}
@@ -1601,6 +2170,59 @@ export default function App() {
                       simMs={snap?.simMs ?? Date.now()}
                     />
                   )}
+                  {tab === "scenario" && scenario === "fragmentation" && (
+                    <FragmentationPanel
+                      state={eusst}
+                      onReload={loadEusst}
+                      events={fragEvents}
+                      store={fragStore}
+                      onStoreReload={loadFragStore}
+                      selectedId={fragEventId}
+                      onSelect={selectFragEvent}
+                      history={fragHistory.eventId === fragEventId ? fragHistory : { loading: !!fragEventId, error: null, file: null }}
+                      onHistoryDownloaded={() => {
+                        void loadFragStore();
+                        if (fragEventId) void loadFragHistory(fragEventId);
+                      }}
+                      set={eventActive && fragSet ? fragSet.info : null}
+                      building={fragBuilding}
+                      setError={fragError}
+                      snapshot={fragSnap}
+                      onSnapshot={setFragSnapshot}
+                      catalogAgeText={mainCatalog ? `element sets ${fmtDuration(nowMin * 60000 - mainCatalog.medianEpochMs)} old` : ""}
+                      settings={fragSettings}
+                      onSettings={(v) => setFragSettings((prev) => ({ ...prev, ...v }))}
+                      breakup={fragAtEvent ? (fragOv?.breakup ?? null) : null}
+                      onGoToEvent={() => fragAction("goto")}
+                      onReplay={(span) => fragAction(span)}
+                      onFlyBreakup={() => fragOv?.flyToBreakup(flat)}
+                      follow={follow}
+                      onFollow={(v) => {
+                        if (v && fragSet?.parents[0] !== undefined && selected !== fragSet.parents[0]) setSelected(fragSet.parents[0]);
+                        setFollow(v);
+                      }}
+                      showPlot={showGabbard}
+                      onShowPlot={setShowGabbard}
+                      plotKind={fragPlot}
+                      onPlotKind={setFragPlot}
+                      orbitMode={orbitMode}
+                      onOrbitMode={setOrbitMode}
+                      reach={{
+                        on: reachOn,
+                        onOpen: openReach,
+                        onClose: closeReach,
+                        view: reachView,
+                        onView: (v) => setReachView((prev) => ({ ...prev, ...v })),
+                        startMs: reachStartMs,
+                        scan: reachScan ? { ...reachScan.scan, done: reachScan.done } : null,
+                        stats: reachStats,
+                        onJumpDark: reachJumpDark,
+                      }}
+                      snap={snap}
+                      sensorCfg={sensorCfg}
+                      nextDarkMs={nextDark}
+                    />
+                  )}
                   {tab === "objects" && filterResult && (
                     <ObjectsPanel
                       catalog={catalog}
@@ -1638,12 +2260,15 @@ export default function App() {
                   )}
                   {tab === "data" && (
                     <DataPanel
-                      catalog={catalog}
+                      catalog={mainCatalog ?? catalog}
                       snap={snap}
                       backendPref={backendPref}
                       onBackend={(b) => {
                         setBackendPref(b);
-                        void engine?.setBackend(b);
+                        // The main catalogue only: an event's objects stay on the CPU (see the event set's build).
+                        const main = mainPropRef.current;
+                        if (main && engine?.propagator === main) void engine.setBackend(b);
+                        else if (main) void main.setBackend(b);
                       }}
                     />
                   )}
@@ -1731,9 +2356,38 @@ export default function App() {
             />
           )}
 
+          {gabbardShown && fragOv && fragSet && fragPlot === "gabbard" && (
+            <GabbardPlot
+              overlay={fragOv}
+              objects={objects}
+              selected={selected}
+              setKey={fragSet.key}
+              view={gabbardView}
+              onView={(v) => setGabbardView((prev) => ({ ...prev, ...v }))}
+              getTime={simNow}
+              onPick={setSelected}
+              onClose={() => setShowGabbard(false)}
+              onSwitch={setFragPlot}
+            />
+          )}
+          {gabbardShown && fragOv && fragSet && fragPlot === "cloud" && (
+            <FragCloudPlot
+              overlay={fragOv}
+              objects={objects}
+              selected={selected}
+              setKey={fragSet.key}
+              getTime={simNow}
+              onPick={setSelected}
+              onClose={() => setShowGabbard(false)}
+              onSwitch={setFragPlot}
+            />
+          )}
+
+          {!reachScreen && !movieOpen && <DataSources sources={dataSources} nowMs={nowMin * 60000} />}
+
           {snap && reachScreen && (
             <ReachBar
-              site={sensorCfg.site.name}
+              site={scenario === "fragmentation" && fragEvent ? `${sensorCfg.site.name} · ${fragEventName(fragEvent)}` : sensorCfg.site.name}
               criterion={reachView.criterion}
               startMs={reachStartMs}
               hours={reachView.hours}
@@ -1789,6 +2443,15 @@ export default function App() {
                     <span>lower</span>
                     <span>re-entry probability</span>
                     <span>higher</span>
+                  </div>
+                </div>
+              ) : scenario === "fragmentation" && eventActive && fragSettings.colorBy === "period" && !reachScreen ? (
+                <div className="sigma-ramp">
+                  <div className="sigma-ramp__bar" style={{ background: periodRampCss() }} />
+                  <div className="sigma-ramp__labels">
+                    <span>shorter</span>
+                    <span>fragment period vs. parent</span>
+                    <span>longer</span>
                   </div>
                 </div>
               ) : undefined

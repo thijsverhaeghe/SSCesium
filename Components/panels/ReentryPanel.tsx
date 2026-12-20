@@ -377,7 +377,7 @@ export function EusstDataStatus({
 
   const update = async (body: object) => {
     setBusy(true);
-    setStatus({ ok: true, text: "Downloading the re-entry predictions and Large vs. Large conjunctions from EU SST… (up to a minute)" });
+    setStatus({ ok: true, text: "Downloading the re-entry predictions, Large vs. Large conjunctions and fragmentation events from EU SST… (up to a minute)" });
     try {
       const res = await fetch("/api/eusst-update", {
         method: "POST",
@@ -454,6 +454,7 @@ export function EusstDataStatus({
                 ["Last download", `${fmtUtc(generatedMs, false)}${ds.trigger ? `, ${TRIGGER_LABEL[ds.trigger]}` : ""}`],
                 ["Re-entry events", fmtInt(ds.events.length)],
                 ["Large vs. Large conjunctions", ds.lvsl ? fmtInt(ds.lvsl.length) : ds.lvslError ? "unavailable" : "not in this download"],
+                ["Fragmentation events", ds.fg ? fmtInt(ds.fg.length) : ds.fgError ? "unavailable" : "not in this download"],
                 ["Stored", state.storage ?? "—"],
                 ["Automatic refresh", state.scheduledRefresh ? "daily (scheduled)" : "off"],
               ]}

@@ -2,7 +2,7 @@
 // mode, base map, …), filters and the catalogue are shared by all scenarios;
 // each scenario adds its own overlay and settings on top.
 
-export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo";
+export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo" | "fragmentation";
 
 export const SCENARIOS: { id: ScenarioId; label: string; short: string; description: string }[] = [
   { id: "catalogue", label: "Catalogue", short: "Catalogue", description: "All objects, with filters" },
@@ -11,6 +11,7 @@ export const SCENARIOS: { id: ScenarioId; label: string; short: string; descript
   { id: "reentry", label: "Re-entries (EU SST)", short: "Re-entries", description: "EU SST re-entry predictions" },
   { id: "conjunction", label: "Conjunctions and RPO", short: "Conjunctions", description: "Close approaches and relative motion between objects" },
   { id: "geo", label: "GEO belt", short: "GEO", description: "Geostationary objects: waterfall plot of longitude over time" },
+  { id: "fragmentation", label: "Fragmentations (EU SST)", short: "Fragmentations", description: "EU SST fragmentation events: the parent and its fragments at the time of the event" },
 ];
 
 /** What the engine hands an overlay every frame. */

@@ -2,9 +2,10 @@
 // downloaded re-entry data. Never import this from browser code.
 //
 // Endpoints: GET only, through eusstApiUrl() (lib/eusstEndpoints.ts), which
-// refuses every path outside the services the account is approved for (Re-entry
-// and Large vs. Large). Never add calls to collision avoidance (/api/ca/event,
-// /api/ca/product) or any upload: EU SST logs them as errors on the account.
+// refuses every path outside the services the account is approved for
+// (Re-entry, Fragmentation and Large vs. Large). Never add calls to collision
+// avoidance (/api/ca/event, /api/ca/product) or any upload: EU SST logs them as
+// errors on the account.
 //
 // Sign-in: OAuth2 password grant (Keycloak). The client id/secret identify
 // this application (EUSST_CLIENT_ID, EUSST_CLIENT_SECRET); the username and
@@ -29,6 +30,8 @@ import {
   historyItemFromProduct,
 } from "./eusst";
 import { eusstApiUrl } from "./eusstEndpoints";
+import { FragEvent, fragEventFromApi } from "./fragmentation";
+import { PrivateFolder } from "./privateStore";
 
 const TOKEN_URL = "https://portalidp.eusst.eu/realms/EUSST/protocol/openid-connect/token";
 const EVENT_DAYS = 150; // events updated within this many days
@@ -41,6 +44,8 @@ const LOCAL_PDF_DIR = path.join(process.cwd(), "data", "eusst-pdf");
 const PDF_WINDOW_DAYS = 3; // PDFs for reports whose window ended at most this long ago
 const PDFS_PER_UPDATE = 4; // new PDFs fetched per update (a few MB each)
 const UPDATE_BUDGET_MS = 32000; // no new PDF downloads after this (functions stop at 60 s)
+const FG_PDF_DAYS = 45; // latest fragmentation report PDFs published at most this long ago
+const FG_PDFS_PER_UPDATE = 2; // new fragmentation report PDFs fetched per update
 
 /** Minimum time between two updates, whoever triggers them (EUSST_MIN_UPDATE_MINUTES, default 30). */
 export function minUpdateMinutes(): number {
@@ -217,6 +222,58 @@ export async function downloadLvsl(token: string, nowMs = Date.now()): Promise<C
   await Promise.all(Array.from({ length: Math.min(4, recent.length) }, worker));
   events.sort((a, b) => b.tcaMs - a.tcaMs);
   return events;
+}
+
+// ---------------------------------------------------------------------------
+// Fragmentations
+
+/**
+ * EU SST's fragmentation events (all of them: a few dozen) with their products.
+ * Two requests: the events (latest product inline) and the product list, which
+ * gives the earlier reports' PDF ids. Without the product list, each event keeps
+ * its latest product only.
+ */
+export async function downloadFragmentations(token: string): Promise<FragEvent[]> {
+  const raw = await apiGet(token, `/api/fg/event?${new URLSearchParams({ $top: "300" })}`);
+  if (!Array.isArray(raw)) throw new Error("EU SST API returned an unexpected fragmentation event list");
+  const byEvent = new Map<string, Record<string, unknown>[]>();
+  try {
+    const list = await apiGet(token, `/api/fg/product?${new URLSearchParams({ $top: "500" })}`);
+    if (Array.isArray(list)) {
+      for (const p of list as Record<string, unknown>[]) {
+        const id = typeof p.eventId === "string" ? p.eventId : null;
+        if (!id) continue;
+        const l = byEvent.get(id);
+        if (l) l.push(p);
+        else byEvent.set(id, [p]);
+      }
+    }
+  } catch (e) {
+    console.warn("EU SST fragmentation products unavailable:", e instanceof Error ? e.message : e);
+  }
+  const events = (raw as Record<string, unknown>[])
+    .map((e) => fragEventFromApi(e, byEvent.get(String(e.eventId ?? ""))))
+    .filter((e): e is FragEvent => !!e);
+  events.sort((a, b) => b.epochMs - a.epochMs);
+  return events;
+}
+
+/** Fragmentation report PDFs stored on this site (by EU SST's numeric product id). */
+export const fgPdfFolder = new PrivateFolder("eusst-fg-pdf/", "eusst-fg-pdf");
+
+export async function storedFgPdfIds(): Promise<string[]> {
+  return (await fgPdfFolder.list()).map((f) => /^(\d{1,12})\.pdf$/.exec(f.name)?.[1]).filter((x): x is string => !!x);
+}
+
+/** The PDF of a fragmentation report, by EU SST's numeric product id. */
+export async function fetchFgReportPdf(token: string, id: string): Promise<ArrayBuffer> {
+  if (!isDownloadId(id)) throw new Error("Invalid product id");
+  const res = await fetch(eusstApiUrl(`/api/fg/product/${id}`), {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
+  });
+  if (!res.ok) throw new Error(`EU SST API /api/fg/product: HTTP ${res.status}`);
+  return res.arrayBuffer();
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +489,36 @@ export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<Eu
       fetched++;
     } catch (err) {
       console.warn(`EU SST PDF ${id} unavailable:`, err instanceof Error ? err.message : err);
+    }
+  }
+  // Fragmentation events, and the latest report of recently updated ones (older reports on request).
+  try {
+    dataset.fg = await downloadFragmentations(token);
+  } catch (e) {
+    dataset.fgError = e instanceof Error ? e.message : String(e);
+    console.warn("EU SST fragmentation events unavailable:", dataset.fgError);
+  }
+  if (dataset.fg) {
+    try {
+      const haveFg = new Set(await storedFgPdfIds());
+      const recent = dataset.fg
+        .map((e) => e.products[e.products.length - 1])
+        .filter((p) => p && !haveFg.has(p.id) && (p.publishMs ?? 0) >= Date.now() - FG_PDF_DAYS * 86400000)
+        .sort((a, b) => (b.publishMs ?? 0) - (a.publishMs ?? 0));
+      let fgFetched = 0;
+      for (const p of recent) {
+        if (fgFetched >= FG_PDFS_PER_UPDATE || Date.now() - t0 > UPDATE_BUDGET_MS) break;
+        try {
+          const bytes = await fetchFgReportPdf(token, p.id);
+          await fgPdfFolder.put(`${p.id}.pdf`, Buffer.from(bytes), "application/pdf");
+          fgFetched++;
+          fetched++;
+        } catch (err) {
+          console.warn(`EU SST fragmentation PDF ${p.id} unavailable:`, err instanceof Error ? err.message : err);
+        }
+      }
+    } catch (e) {
+      console.warn("Could not store fragmentation PDFs:", e instanceof Error ? e.message : e);
     }
   }
   const storage = await saveDataset(dataset);

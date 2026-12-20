@@ -87,8 +87,36 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
   clock line or Shift + click/drag move the clock. Region presets
   (Europe & Africa, Indian Ocean, Asia & Pacific, Americas) set the plot's range, which is
   marked on the ring, and *Show these longitudes in 3D* points the camera at it.
+- **Fragmentations.** EU SST's fragmentation events (search by name, designator or NORAD
+  number; filter by regime); on the globe the parents still in orbit stand out, and clicking
+  one opens its event. Choosing an event loads its own objects in place of the catalogue: the
+  parent, the fragments and the other pieces of the launch, with the element sets from the
+  time of the event (*Space-Track history*, below), or today's catalogue as a fallback, said
+  so on screen. Snapshots: at the event, one month, three months and a year later, and today.
+  The clock goes to the event, the camera to the breakup point (the parent's position at the
+  event epoch, marked with its altitude). *Replay* loops the first orbit, day or week in about
+  half a minute. The colours change at the breakup: before it the intact parent is pale
+  cyan; at the event epoch a pulse rings out from the breakup point, the parent turns pink,
+  the fragments appear white-hot and cool to amber over 8 simulated minutes, and the other
+  pieces of the launch dim. The legend shows both states of the parent.
+  Two plots, switched in the dock or the tab: the *debris cloud* puts the parent at the
+  centre and each fragment at its offset from it (in-track against radial or cross-track,
+  curvilinear in the parent's orbit frame, so it still holds once the cloud wraps around the
+  orbit). Its scale follows the cloud: a few kilometres in the first hour, when the whole
+  cloud is one dot on the globe, then tens, hundreds and thousands of kilometres as it
+  spreads along the orbit (*Fit* each axis, or *1:1* for the real shape). The *Gabbard
+  diagram* plots each object's apogee (▲) and perigee (▼) against its period or
+  inclination, osculating at the clock (live) or from the element sets' mean elements.
+  An event's objects are always propagated with the f64 CPU SGP4 (the worker pool): the GPU
+  kernels compute in f32, which weeks from an element set quantises time to about 0.2 s,
+  one or two kilometres along the orbit.
+  Fragments can be coloured by role or by their period against the parent's (shorter:
+  energy lost; longer: gained); *All orbits* draws every orbit in the dots' colours. *Sensor
+  reach* opens the Sensor tab's reach screen for the event's objects (could see or could
+  detect, 24 h or 7 days from the clock, counted per role). The EU SST reports (short,
+  medium and long term) open as PDFs. See *EU SST fragmentation data*.
 
-Both plots sit in a dock at the bottom right that can be resized from its top-left corner
+The plots sit in a dock at the bottom right that can be resized from its top-left corner
 (the size is remembered) or closed; they are not part of recorded movies.
 
 ### Shared
@@ -108,11 +136,14 @@ Both plots sit in a dock at the bottom right that can be resized from its top-le
   names on the globe and the map. The list is kept in the browser (NORAD ids).
 - **Orbits per scenario.** None, the selected object, the filtered objects, or the scenario's
   own set: the objects the sensor observed, the objects over the country, the re-entry
-  objects, the primary and secondaries, or the GEO objects of interest. The choice is remembered per scenario and is also in each scenario's tab.
+  objects, the primary and secondaries, the GEO objects of interest, or a fragmentation's parent. The choice is remembered per scenario and is also in each scenario's tab.
 - **Earth occlusion.** Dots and labels behind the Earth are hidden.
 - **Warnings.** The status row warns when the element sets are more than 3 days old and, in
-  the Re-entries and Conjunctions scenarios, when the EU SST data is more than 6 h old (red
-  after 24 h).
+  the Re-entries, Conjunctions and Fragmentations scenarios, when the EU SST data is more than
+  6 h old (red after 24 h).
+- **Data sources.** Bottom left on every screen: where the data on show comes from and how
+  old it is (orbits: Space-Track catalogue, or an event's stored history or the fallback; EU
+  SST data; country borders; the sensor model). Click it for the details.
 - **Time bar.** Play forwards or backwards, step, speeds from 1× to 21,600×, an editable UTC
   time, *Now* and *Epoch*. The time axis can be dragged to scrub, scrolled to zoom
   (shift-scroll or right-drag to pan) and set to 1 h … 7 d or *Fit* the scenario. *In* and
@@ -135,7 +166,8 @@ Both plots sit in a dock at the bottom right that can be resized from its top-le
   and the re-entry corridor are drawn on both.
 - **Map buttons.** Top right: *2D*/*3D* switches between the map and the globe; the house
   returns to the global view; the last button flies to the scenario's view (sensor, country,
-  selected re-entry, the conjunction's primary or the waterfall's longitudes).
+  selected re-entry, the conjunction's primary, the waterfall's longitudes or the breakup
+  point).
 
 ## Sensor model (indicative, not operational)
 
@@ -218,7 +250,7 @@ The Conjunctions scenario uses EU SST's Large vs. Large screening (`/api/ca/lvsl
   Fragmentation Analysis (FG) and Large vs. Large screening (LvsL), not for collision
   avoidance (CA). EU SST logs every request to a service an account is not approved for as
   an error. So every API request goes through `lib/eusstEndpoints.ts`: GET only, and only to
-  the RE and LvsL paths listed there. Anything else (`/api/ca/event`, ephemeris uploads, …)
+  the RE, FG and LvsL paths listed there. Anything else (`/api/ca/event`, ephemeris uploads, …)
   is refused before it is sent. Add a path there only after EU SST has approved the service,
   and never probe an endpoint to see whether the account has access.
 
@@ -231,6 +263,46 @@ The Conjunctions scenario uses EU SST's Large vs. Large screening (`/api/ca/lvsl
   indicative: element sets are not covariance-bearing ephemerides, and errors of a few km
   at a few days from the epoch are normal. The panel warns when an element set is more than
   3 days old.
+
+## EU SST fragmentation data
+
+The Fragmentations scenario uses EU SST's Fragmentation Analysis service (FG).
+
+- **Events.** Each EU SST update (above) also downloads the fragmentation events and the list
+  of their products (two GET requests) and stores them with the re-entry data. An event's
+  designator sometimes comes as a NORAD number; it is then taken from the event id.
+- **Reports.** Each update also stores the latest report of events updated in the last 45
+  days (at most 2 per update). Any other report can be downloaded once with your own EU SST
+  account (*Get PDF*, one request) and is then stored for everyone. Reports are marked
+  "Unclassified / LIMITE (Official Use Only)": only people with the site password see them.
+- **Orbits at the time of the event (Space-Track history).** Today's catalogue only has the
+  pieces still in orbit, with today's element sets. For the orbits as they were, *Download
+  from Space-Track* in the event (with your own Space-Track account; the password is used
+  once and not stored) fetches the launch's pieces (`satcat`) and their element sets
+  (`gp_history`) from 3 days before to 10 days after the event, plus a few days around one
+  month, three months and a year later: a handful of queries, within Space-Track's limits.
+  The result is reduced (each object's last element set before the event, first after it,
+  the parent's track every 6 h, one per snapshot), gzipped (a few kB to a few hundred kB) and
+  stored on the site for everyone: Vercel Blob (`frag/private/…`) or `data/frag/` locally
+  (git-ignored). An event can be downloaded again only when Space-Track can have new data
+  for it (a later snapshot has started) and at most once a day; downloads of different
+  events are at least 30 s apart.
+- **Fragments.** With the history: the pieces of the parent's launch first catalogued after
+  the event (and not catalogued before it); fragments catalogued after the stored windows
+  use today's element sets. In the fallback: the launch's pieces catalogued as debris.
+  The counts are shown next to EU SST's.
+- **Fragments at the breakup point (model).** A fragment's first element set is from days or
+  weeks after the event; SGP4 propagated back from it drifts mostly along the orbit (drag,
+  timing), so at the event epoch the fragments are spread over hundreds of kilometres
+  instead of at the parent. At the event, each fragment is shifted along its own orbit
+  (within half a period) to where it comes closest to the breakup point, and the shift fades
+  out towards the fragment's own element set, where the set is exact (METEOR 2-7,
+  2026-10-05: shifts of 3 s to 1 min, 1 to 3 km from the breakup point instead of 20 to
+  450 km). *Fragments start at the breakup point* turns it off. A piece taken for a fragment
+  whose orbit never comes within 150 km of the breakup point is older debris of the launch
+  and is counted with the other pieces.
+- **Fallback.** This is the only scenario where outdated orbits are shown when the right ones
+  are missing; the panel and the data-source indicator say so.
 
 ## Password protection
 
@@ -323,23 +395,31 @@ lib/catalogStore.ts       Blob naming and the newest-catalogue rule
 pages/api/update-tle.ts   Space-Track download (GP class, last 30 days, with metadata)
 pages/api/eusst-*.ts      EU SST update with a user's account (download + store), stored data, PDF reports,
                           scheduled refresh (eusst-cron.ts)
+pages/api/frag-*.ts       fragmentations: stored index and histories (frag-data), Space-Track history download
+                          (frag-history), EU SST FG report PDFs (frag-report)
+lib/fragmentation.ts      fragmentation events (from the FG API), histories, an event's data set per snapshot
+lib/fragHistoryServer.ts  Space-Track history download, reduction and storage (server only)
+lib/spaceTrack.ts         Space-Track sign-in and queries (server only)
+lib/privateStore.ts       private Blob folder (local data/ fallback) for stored files
 vercel.json               Vercel Cron schedule for the EU SST refresh
 lib/eusstServer.ts        EU SST sign-in, download and storage (server only)
-lib/eusstEndpoints.ts     the only EU SST endpoints the site may call (RE and LvsL, GET only)
+lib/eusstEndpoints.ts     the only EU SST endpoints the site may call (RE, FG and LvsL, GET only)
 lib/eusst.ts              EU SST data model and conversion from the API
 Components/App.tsx        state, boot sequence, scenarios, layout
 Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, ProfilePanel.tsx
-Components/PlotDock.tsx   resizable dock for the plots; RicPlot.tsx (relative motion), WaterfallPlot.tsx (GEO)
-Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO), the object picker,
-                          and Objects, Display, Data
+Components/PlotDock.tsx   resizable dock for the plots; RicPlot.tsx (relative motion), WaterfallPlot.tsx (GEO),
+                          GabbardPlot.tsx and FragCloudPlot.tsx (fragmentations)
+Components/DataSources.tsx  data-source indicator (bottom left)
+Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO, Fragmentations), the
+                          object picker, and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
                           scenario overlays, background scans, frame capture, 3D/2D view
 lib/orbitLayer.ts         batched orbit renderer: every orbit in one draw call (sensor reach)
 lib/sensorReach.ts        sensor-reach scan (could see / could detect over a window)
 Components/ReachBar.tsx   bottom bar of the sensor-reach view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
-lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding) and GEO (ring, waterfall)
-                          overlays: drawing, classification, camera
+lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding), GEO (ring, waterfall) and
+                          fragmentation (roles, breakup point, osculating elements) overlays
 lib/conjunction.ts        closest-approach search and RIC decomposition (SGP4, f64)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording

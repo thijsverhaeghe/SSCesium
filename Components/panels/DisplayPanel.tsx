@@ -9,6 +9,7 @@ const COLOR_NOTE: Partial<Record<ScenarioId, string>> = {
   sensor: "While the coverage simulation runs, dots are coloured by observation status instead.",
   country: "Objects over the country are orange; the others keep these colours (or are dimmed, see the Country tab).",
   reentry: "Re-entry objects are coloured by EU SST risk level; the rest of the catalogue (if shown) keeps these colours, dimmed.",
+  fragmentation: "In an event, the parent, fragments and other pieces of the launch have their own colours (see the Fragmentations tab); in the list, the events' parents stand out.",
 };
 
 const BASEMAP_LABEL: Record<BaseMap, string> = { tiles: "Street map", natural: "Natural Earth", ion: "Satellite" };

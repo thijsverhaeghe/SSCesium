@@ -53,17 +53,29 @@ function ReachEntry({ reach, snap }: { reach: ReachProps; snap: EngineSnapshot |
   );
 }
 
-/** The reach screen's controls (in place of the sensor view's sections). */
-function ReachScreen({
+const CRITERION_OPTIONS: { value: ReachCriterion; label: string; title: string }[] = [
+  { value: "for", label: "Could see", title: "Passes through the field of regard (geometry only, any time of day)" },
+  { value: "model", label: "Could detect", title: "Detected by the full model: darkness, sunlit, brightness" },
+  { value: "observed", label: "Detected", title: "Detected by the coverage simulation up to now" },
+];
+
+/** The reach screen's controls (in place of the sensor view's sections; also used by the Fragmentations tab). */
+export function ReachScreen({
   reach,
   cfg,
   snap,
   nextDarkMs,
+  criteria = ["for", "model", "observed"],
+  backLabel = "Back to the sensor view",
+  intro,
 }: {
   reach: ReachProps;
   cfg: SensorConfig;
   snap: EngineSnapshot | null;
   nextDarkMs: number | null | undefined;
+  criteria?: ReachCriterion[];
+  backLabel?: string;
+  intro?: React.ReactNode;
 }) {
   const { view, scan, stats } = reach;
   const building = snap?.reach.building ?? null;
@@ -72,22 +84,18 @@ function ReachScreen({
   return (
     <Section title="Sensor reach">
       <p className="ui-muted small">
-        The orbits of the objects that pass the filter and are within the sensor&rsquo;s reach, one revolution each at{" "}
+        {intro ?? "The orbits of the objects that pass the filter and are within the sensor\u2019s reach"}, one revolution each at{" "}
         {fmtUtc(reach.startMs, false)}, when the clock stopped. On the globe they are drawn in the inertial frame, on the map as
         ground tracks.
       </p>
       <div className="ui-row">
-        <Button onClick={reach.onClose}>Back to the sensor view</Button>
+        <Button onClick={reach.onClose}>{backLabel}</Button>
       </div>
       <Field label="Within reach">
         <Segmented<ReachCriterion>
           value={view.criterion}
           onChange={(criterion) => reach.onView({ criterion })}
-          options={[
-            { value: "for", label: "Could see", title: "Passes through the field of regard (geometry only, any time of day)" },
-            { value: "model", label: "Could detect", title: "Detected by the full model: darkness, sunlit, brightness" },
-            { value: "observed", label: "Detected", title: "Detected by the coverage simulation up to now" },
-          ]}
+          options={CRITERION_OPTIONS.filter((o) => criteria.includes(o.value))}
         />
       </Field>
       {view.criterion !== "observed" && (

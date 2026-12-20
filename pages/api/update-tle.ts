@@ -4,6 +4,7 @@ import path from "path";
 import { GpRecord, gpRecordsToCatalogFiles } from "@/lib/catalog";
 import { isAuthorized } from "@/lib/siteAuth";
 import { BLOB_DIR } from "@/lib/catalogStore";
+import { ST_BASE, spaceTrackLogin as login } from "@/lib/spaceTrack";
 
 // Downloads the current Space-Track GP catalogue (on-orbit objects with an
 // element set from the last 30 days) and stores it as
@@ -11,32 +12,10 @@ import { BLOB_DIR } from "@/lib/catalogStore";
 //   - a small metadata file (object type, country, RCS size, launch date).
 // On Vercel both go to Blob storage; locally they are written to /public.
 
-const ST_BASE = "https://www.space-track.org";
 const GP_FILTER = "class/gp/decay_date/null-val/epoch/%3Enow-30/orderby/norad_cat_id";
 const GP_FIELDS = "NORAD_CAT_ID,OBJECT_NAME,OBJECT_ID,OBJECT_TYPE,COUNTRY_CODE,RCS_SIZE,LAUNCH_DATE,TLE_LINE0,TLE_LINE1,TLE_LINE2";
 
 export const config = { maxDuration: 60 };
-
-function cookieHeaderFrom(setCookie: string | null): string | null {
-  if (!setCookie) return null;
-  const parts = setCookie.split(/,(?=\s*[^=;,:\s]+=[^;,:\s]+)/g);
-  const pairs = parts.map((p) => p.trim().split(";")[0]).filter(Boolean);
-  return pairs.length ? pairs.join("; ") : null;
-}
-
-async function login(username: string, password: string): Promise<string> {
-  const res = await fetch(`${ST_BASE}/ajaxauth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: `identity=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`,
-  });
-  if (!res.ok) throw new Error(`Space-Track login failed (HTTP ${res.status})`);
-  const body = await res.text();
-  if (/failed/i.test(body)) throw new Error("Space-Track login failed: check username and password");
-  const cookie = cookieHeaderFrom(res.headers.get("set-cookie"));
-  if (!cookie) throw new Error("Space-Track login returned no session cookie");
-  return cookie;
-}
 
 async function downloadCatalog(cookie: string, generated: string) {
   // Preferred: GP class as JSON with metadata fields.

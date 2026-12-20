@@ -47,6 +47,19 @@ function ensureGpu() {
   return gpuReady;
 }
 
+/**
+ * The page's GPU object is shared by every propagator (the catalogue's, and a fragmentation
+ * event's), and each wasm call borrows it until it returns: an async propagation holds it
+ * until it resolves, so a second call meanwhile fails ("recursive use of an object"). All
+ * calls on it go through this queue, one at a time and in order.
+ */
+let gpuQueue: Promise<unknown> = Promise.resolve();
+function withGpu<T>(fn: () => T | Promise<T>): Promise<T> {
+  const run = gpuQueue.then(fn, fn);
+  gpuQueue = run.catch(() => undefined);
+  return run;
+}
+
 const MIN_RADIUS_KM = 6300;
 /** sgp4.gl's GPU kernels are f32 and refuse |t| >= 1e5 min (~69 d) from epoch. */
 const GPU_MAX_MINUTES = 99_000;
@@ -160,25 +173,29 @@ export class Propagator {
       const g = await ensureGpu();
       if (g && !this.disposed) {
         const gpuConsts = this.constants.map((c) => WasmGpuConsts.from_constants(c));
-        this.setId = g.gpu.register_const_set(gpuConsts);
-        this.gpu = g.gpu;
-        this.kind = g.kind;
-        return;
+        const setId = await withGpu(() => g.gpu.register_const_set(gpuConsts));
+        if (this.disposed) {
+          void withGpu(() => g.gpu.unregister_const_set(setId));
+        } else {
+          this.setId = setId;
+          this.gpu = g.gpu;
+          this.kind = g.kind;
+          return;
+        }
       }
     }
     this.kind = "CPU";
   }
 
   private releaseGpu() {
-    if (this.gpu && this.setId !== null) {
-      try {
-        this.gpu.unregister_const_set(this.setId);
-      } catch (e) {
-        console.warn("unregister_const_set failed", e);
-      }
-    }
+    const gpu = this.gpu;
+    const setId = this.setId;
     this.gpu = null;
     this.setId = null;
+    // Queued: after any propagation of this set already waiting for the GPU.
+    if (gpu && setId !== null) {
+      void withGpu(() => gpu.unregister_const_set(setId)).catch((e) => console.warn("unregister_const_set failed", e));
+    }
   }
 
   /**
@@ -227,9 +244,11 @@ export class Propagator {
         else if (-m > maxAbs) maxAbs = -m;
       }
       let out: Float32Array;
-      if (this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES) {
+      const gpu = this.gpu;
+      const setId = this.setId;
+      if (gpu && setId !== null && maxAbs < GPU_MAX_MINUTES) {
         this.lastUsed = this.kind;
-        out = await this.gpu.propagate_registered_f32(this.setId, this.minutes);
+        out = await withGpu(() => gpu.propagate_registered_f32(setId, this.minutes));
         this.fixResonant(out);
       } else if (this.pool) {
         this.lastUsed = "CPU";
@@ -267,8 +286,10 @@ export class Propagator {
         else if (-m > maxAbs) maxAbs = -m;
       }
       let out: Float32Array;
-      if (this.gpu && this.setId !== null && maxAbs < GPU_MAX_MINUTES) {
-        out = await this.gpu.propagate_registered_f32(this.setId, this.minutes);
+      const gpu = this.gpu;
+      const setId = this.setId;
+      if (gpu && setId !== null && maxAbs < GPU_MAX_MINUTES) {
+        out = await withGpu(() => gpu.propagate_registered_f32(setId, this.minutes));
         this.fixResonant(out);
       } else if (this.pool) {
         out = await this.pool.propagateTimes(times);

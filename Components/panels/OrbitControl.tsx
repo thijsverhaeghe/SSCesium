@@ -12,6 +12,7 @@ const SCENARIO_OPTION: Partial<Record<ScenarioId, { label: string; title: string
   reentry: { label: "Re-entry objects", title: "All objects in the re-entry list that are still in orbit" },
   conjunction: { label: "Primary and secondaries", title: "The objects of the conjunction" },
   geo: { label: "Objects of interest", title: "The GEO objects you picked" },
+  fragmentation: { label: "Parent", title: "The parent object(s) of the fragmentation (all orbits at once: Fragmentations tab)" },
 };
 
 export function orbitOptions(scenario: ScenarioId): { value: OrbitMode; label: string; title?: string }[] {

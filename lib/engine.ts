@@ -69,9 +69,10 @@ export interface SensorDisplaySettings {
 }
 
 /**
- * Sensor reach (Sensor scenario, a screen of its own with the clock stopped): the orbits of
- * every object that passes the filter, in one batched draw call, and the dots, coloured by
- * whether the sensor can detect the object.
+ * Sensor reach (Sensor and Fragmentations scenarios, a screen of its own with the clock
+ * stopped): the orbits of every object that passes the filter, in one batched draw call, and
+ * the dots, coloured by whether the sensor can detect the object. The Fragmentations scenario
+ * also uses the batched orbits on their own, coloured like the dots (colorBy "dots").
  */
 export interface ReachDisplay {
   enabled: boolean;
@@ -83,6 +84,8 @@ export interface ReachDisplay {
   onlyReachable: boolean;
   /** Line opacity of the orbits within reach (0..1). */
   opacity: number;
+  /** "reach": within / out of reach (default). "dots": each orbit in its dot's colour, the dots as they are. */
+  colorBy?: "reach" | "dots";
 }
 
 export const REACH_IN_HEX = "#3ddc84";
@@ -364,6 +367,11 @@ export class SceneEngine {
   private reach: ReachDisplay = { enabled: false, flags: null, live: false, onlyReachable: false, opacity: 0.25 };
   private reachRgba = new Uint8Array(0);
   private reachColorsDirty = true;
+  /** Sensor simulation of each data set swapped out by setData, by its object array. */
+  private sensorStash = new WeakMap<
+    SpaceObject[],
+    { sensor: SensorSimulation; sigmaKey: Uint32Array; active: boolean; startedMs: number; sampledMs: number; skippedMs: number; epochs: number }
+  >();
   private reachColorsWall = 0;
   private savedAntialiasing: { msaa: number; fxaa: boolean } | null = null;
   private ellipsoids: Cesium.Primitive[] = [];
@@ -386,6 +394,8 @@ export class SceneEngine {
 
   // Pumping & stats
   private pumping = false;
+  /** Propagate the display epoch again even if the clock has not moved (see refreshPositions). */
+  private repropagate = false;
   private loopStarted = false;
   private frameWaiters: (() => void)[] = [];
   private frames = 0;
@@ -504,8 +514,29 @@ export class SceneEngine {
   // -------------------------------------------------------------------------
   // Data
 
+  /**
+   * Installs a data set: the objects and their propagator. Can be called again with
+   * another set (the Fragmentations scenario shows an event's own objects); the
+   * sensor simulation of the set being replaced is kept and comes back with it.
+   */
   setData(catalog: Catalog, propagator: Propagator, sensorConfig: SensorConfig, startMs: number) {
+    if (this.sensor && this.objects.length) {
+      this.sensorStash.set(this.objects, {
+        sensor: this.sensor,
+        sigmaKey: this.sigmaKey,
+        active: this.sensorActive,
+        startedMs: this.sensorStartedMs,
+        sampledMs: this.sampledMs,
+        skippedMs: this.skippedMs,
+        epochs: this.epochs,
+      });
+    }
+    this.sensorRunning = false;
+    this.cancelScan();
     this.prop = propagator;
+    this.displayPV = null; // the previous set's positions: another length
+    this.propMs = 0;
+    this.selected = null;
     this.objects = catalog.objects;
     this.n = catalog.objects.length;
     const n = this.n;
@@ -533,7 +564,27 @@ export class SceneEngine {
     this.baseKey = new Uint32Array(n);
     this.sigmaKey = new Uint32Array(n);
     this.sizeKey = new Float32Array(n);
-    this.sensor = new SensorSimulation(catalog.objects, sensorConfig);
+    const kept = this.sensorStash.get(catalog.objects);
+    if (kept) {
+      this.sensor = kept.sensor;
+      this.sensor.configure(sensorConfig);
+      this.sigmaKey = kept.sigmaKey;
+      this.sensorActive = kept.active;
+      this.sensorStartedMs = kept.startedMs;
+      this.sampledMs = kept.sampledMs;
+      this.skippedMs = kept.skippedMs;
+      this.epochs = kept.epochs;
+    } else {
+      this.sensor = new SensorSimulation(catalog.objects, sensorConfig);
+      this.sensorActive = false;
+      this.sensorStartedMs = 0;
+      this.sampledMs = 0;
+      this.skippedMs = 0;
+      this.epochs = 0;
+    }
+    this.ellipsoidListTime = 0;
+    this.tracksDirty = true;
+    this.orbitsDirty = true;
     this.ground = this.sensor.ground;
     this.computeBaseColors();
     this.allColorsDirty = true;
@@ -653,7 +704,8 @@ export class SceneEngine {
             const k = Math.max(1, Math.min(16, Math.floor(24 / perEpoch)));
             scanTimes = scan.times.slice(scan.next, scan.next + k);
           }
-          const needDisplay = now !== this.displayMs || !this.displayPV;
+          const needDisplay = this.repropagate || now !== this.displayMs || !this.displayPV;
+          this.repropagate = false;
           if (epochs.length || needDisplay || scanTimes.length) {
             const outs = await prop.propagateMany([...epochs, ...scanTimes, ...(needDisplay ? [now] : [])]);
             if (!this.destroyed && prop === this.prop) {
@@ -926,7 +978,7 @@ export class SceneEngine {
   private colorFor(i: number): number {
     const o = this.overlay?.color?.(i);
     if (o) return o;
-    if (this.reachShown) {
+    if (this.reachShown && this.reach.colorBy !== "dots") {
       const f = this.reachFlags();
       return f && f[i] ? KEY_REACH_IN : KEY_REACH_OUT;
     }
@@ -1143,6 +1195,7 @@ export class SceneEngine {
   markColorsDirty(indices?: number[]) {
     if (!indices) this.allColorsDirty = true;
     else for (const i of indices) this.dirtyColors.push(i);
+    if (this.reach.colorBy === "dots") this.reachColorsDirty = true;
   }
 
   /** For overlays: recompute the orbit tracks (their set of objects changed). */
@@ -1153,6 +1206,11 @@ export class SceneEngine {
   /** For overlays: re-apply visibility. */
   refreshVisibility() {
     this.positionsDirty = !!this.displayPV;
+  }
+
+  /** For overlays: propagate again at the same time (an object's time shift changed while the clock stands still). */
+  refreshPositions() {
+    this.repropagate = true;
   }
 
   get catalogObjects(): SpaceObject[] {
@@ -1680,9 +1738,9 @@ export class SceneEngine {
   // -------------------------------------------------------------------------
   // Sensor reach: every orbit, coloured by whether the sensor can detect the object
 
-  /** Sensor reach is on and can be drawn (Sensor scenario, WebGL 2). */
+  /** Sensor reach (or the Fragmentations scenario's batched orbits) is on and can be drawn (WebGL 2). */
   private get reachShown(): boolean {
-    return this.reach.enabled && this.scenario === "sensor" && this.orbitLayer.supported;
+    return this.reach.enabled && (this.scenario === "sensor" || this.scenario === "fragmentation") && this.orbitLayer.supported;
   }
 
   setReach(next: Partial<ReachDisplay>) {
@@ -1695,7 +1753,7 @@ export class SceneEngine {
     }
     // The dots take the reach colours (and mask) in the reach screen.
     const r = this.reach;
-    if (r.enabled !== prev.enabled || r.flags !== prev.flags || r.onlyReachable !== prev.onlyReachable || r.live) this.reachDotsChanged();
+    if (r.enabled !== prev.enabled || r.flags !== prev.flags || r.onlyReachable !== prev.onlyReachable || r.colorBy !== prev.colorBy || r.live) this.reachDotsChanged();
   }
 
   private reachDotsChanged() {
@@ -1780,6 +1838,23 @@ export class SceneEngine {
     const a = Math.round(255 * Math.min(1, Math.max(0, r.opacity)));
     const aOut = r.onlyReachable ? 0 : Math.round(a * REACH_OUT_ALPHA);
     const mask = this.filterMask;
+    if (r.colorBy === "dots") {
+      // Each orbit in its dot's colour; hidden with its dot (filter, overlay).
+      const vis = this.overlay?.visible?.bind(this.overlay);
+      const force = this.overlay?.forceShow?.bind(this.overlay);
+      const c = { red: 0, green: 0, blue: 0, alpha: 0 };
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        unpack(this.overlay?.color?.(i) || this.baseKey[i], c);
+        const shown = (mask[i] || (force && force(i))) && (!vis || vis(i));
+        out[o] = Math.round(c.red * 255);
+        out[o + 1] = Math.round(c.green * 255);
+        out[o + 2] = Math.round(c.blue * 255);
+        out[o + 3] = shown ? Math.round(a * Math.min(1, c.alpha / 0.95)) : 0;
+      }
+      this.orbitLayer.setColors(out, n);
+      return;
+    }
     for (let i = 0; i < n; i++) {
       const o = i * 4;
       const reachable = flags ? flags[i] === 1 : false;

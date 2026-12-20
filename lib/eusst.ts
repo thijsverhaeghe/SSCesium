@@ -12,6 +12,8 @@
 //  - Global-region overflights cover the whole window: together they give
 //    time-tagged points on EU SST's predicted ground track.
 
+import type { FragEvent } from "./fragmentation";
+
 export type ReentryProductType = "report" | "30drl";
 
 export interface Overflight {
@@ -152,6 +154,10 @@ export interface EusstDataset {
   lvsl?: ConjunctionEvent[];
   /** Why the Large vs. Large list could not be downloaded, if it could not. */
   lvslError?: string;
+  /** Fragmentation events (absent in downloads made before they were added). */
+  fg?: FragEvent[];
+  /** Why the fragmentation events could not be downloaded, if they could not. */
+  fgError?: string;
 }
 
 // ---------------------------------------------------------------------------

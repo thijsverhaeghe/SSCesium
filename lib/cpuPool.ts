@@ -19,8 +19,10 @@ export class CpuPool {
 
   constructor(tles: [string, string, string][], epochs: Float64Array, threads: number) {
     const n = tles.length;
-    this.threads = Math.max(1, Math.min(threads, n));
-    const size = Math.ceil(n / this.threads);
+    // No empty slices: with few objects (a fragmentation event's) ceil(n / threads) can
+    // leave the last workers starting past the end (19 objects on 6 threads: 5 slices of 4).
+    const size = Math.max(1, Math.ceil(n / Math.max(1, Math.min(threads, n))));
+    this.threads = Math.max(1, Math.ceil(n / size));
     const readies: Promise<void>[] = [];
     for (let k = 0; k < this.threads; k++) {
       const start = k * size;
