@@ -4,7 +4,7 @@ import path from "path";
 import { GpRecord, gpRecordsToCatalogFiles } from "@/lib/catalog";
 import { isAuthorized } from "@/lib/siteAuth";
 import { BLOB_DIR } from "@/lib/catalogStore";
-import { NO_STORAGE_MESSAGE, blobConfigured } from "@/lib/privateStore";
+import { NO_STORAGE_MESSAGE, blobConfigured, publicBlobAuth } from "@/lib/privateStore";
 import { ST_BASE, spaceTrackLogin as login } from "@/lib/spaceTrack";
 
 // Downloads the current Space-Track GP catalogue (on-orbit objects with an
@@ -69,7 +69,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       // by browsers and the CDN, so overwriting one name would keep serving the
       // old catalogue. /api/get-tle picks the newest; older ones are the history.
       const { put } = await import("@vercel/blob");
-      const opts = { access: "public" as const, addRandomSuffix: false };
+      const opts = { access: "public" as const, addRandomSuffix: false, ...publicBlobAuth() };
       const stem = `${BLOB_DIR}catalog-${generated.replace(/[:.]/g, "-")}`;
       // Metadata first: get-tle looks for the .txt, so it never sees a half-written pair.
       if (metaText) await put(`${stem}-meta.json`, metaText, { ...opts, contentType: "application/json" });

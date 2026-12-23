@@ -2,6 +2,7 @@
 
 import React from "react";
 import "cesium/Build/Cesium/Widgets/widgets.css";
+import { apiMessage, readApiJson } from "@/lib/apiJson";
 import { DEG, sunElevationAt } from "@/lib/astro";
 import { Catalog, REGIMES, countCountries, subsetCatalog } from "@/lib/catalog";
 import { baseColor, unpack } from "@/lib/colors";
@@ -125,6 +126,7 @@ const EMPTY_EUSST: EusstState = {
   storage: null,
   clientConfigured: false,
   storageConfigured: true,
+  updateTokenRequired: true, // shown until the server says otherwise
   minUpdateMinutes: 30,
   nextUpdateMs: null,
   scheduledRefresh: false,
@@ -722,6 +724,7 @@ export default function App() {
         storage: j.storage,
         clientConfigured: !!j.clientConfigured,
         storageConfigured: j.storageConfigured !== false,
+        updateTokenRequired: j.updateTokenRequired !== false,
         minUpdateMinutes: typeof j.minUpdateMinutes === "number" ? j.minUpdateMinutes : 30,
         nextUpdateMs: typeof j.nextUpdateMs === "number" ? j.nextUpdateMs : null,
         scheduledRefresh: !!j.scheduledRefresh,
@@ -1028,13 +1031,21 @@ export default function App() {
     if (scenario === "fragmentation" && !fragStore) void loadFragStore();
   }, [scenario, fragStore, loadFragStore]);
 
-  const loadFragHistory = React.useCallback(async (eventId: string) => {
+  /** `justStored`: right after a download, retried a few times before concluding it is not there. */
+  const loadFragHistory = React.useCallback(async (eventId: string, justStored = false) => {
     setFragHistory({ eventId, loading: true, error: null, file: null });
     try {
-      const res = await fetch(`/api/frag-data?eventId=${encodeURIComponent(eventId)}`, { cache: "no-store" });
-      const j = await res.json();
-      if (!res.ok || !j.success) throw new Error(j.message || `HTTP ${res.status}`);
-      setFragHistory((h) => (h.eventId === eventId ? { eventId, loading: false, error: null, file: j.history ?? null } : h));
+      let file: FragHistory | null = null;
+      for (let attempt = 0; ; attempt++) {
+        const res = await fetch(`/api/frag-data?eventId=${encodeURIComponent(eventId)}`, { cache: "no-store" });
+        const j = await readApiJson(res);
+        if (!res.ok || !j.success) throw new Error(apiMessage(j, `HTTP ${res.status}`));
+        file = (j.history as FragHistory | null) ?? null;
+        if (file || !justStored || attempt >= 3) break;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      if (!file && justStored) throw new Error("the download was stored, but the server cannot read it back yet. Reload the page in a minute");
+      setFragHistory((h) => (h.eventId === eventId ? { eventId, loading: false, error: null, file } : h));
     } catch (e) {
       const text = `Could not load the stored orbits: ${e instanceof Error ? e.message : String(e)}`;
       setFragHistory((h) => (h.eventId === eventId ? { eventId, loading: false, error: text, file: null } : h));
@@ -2184,7 +2195,7 @@ export default function App() {
                       history={fragHistory.eventId === fragEventId ? fragHistory : { loading: !!fragEventId, error: null, file: null }}
                       onHistoryDownloaded={() => {
                         void loadFragStore();
-                        if (fragEventId) void loadFragHistory(fragEventId);
+                        if (fragEventId) void loadFragHistory(fragEventId, true);
                       }}
                       set={eventActive && fragSet ? fragSet.info : null}
                       building={fragBuilding}
@@ -2262,6 +2273,7 @@ export default function App() {
                   )}
                   {tab === "data" && (
                     <DataPanel
+                      tokenRequired={eusst.updateTokenRequired}
                       catalog={mainCatalog ?? catalog}
                       snap={snap}
                       backendPref={backendPref}

@@ -18,6 +18,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       clientConfigured: !!process.env.EUSST_CLIENT_ID,
       // False on Vercel without a Blob store: updates could not be kept.
       storageConfigured: storageAvailable(),
+      // The forms show the update-token field only when the site asks for one.
+      updateTokenRequired: !!process.env.APP_UPDATE_TOKEN,
       minUpdateMinutes: minUpdateMinutes(),
       nextUpdateMs: await nextUpdateAllowedMs(),
       scheduledRefresh: scheduledRefreshConfigured(),

@@ -11,11 +11,14 @@ const USER_KEY = "ssc-spacetrack-username";
 const signedIn = () => typeof document !== "undefined" && /(?:^|;\s*)ssc_signed_in=1(?:;|$)/.test(document.cookie);
 
 export function DataPanel({
+  tokenRequired,
   catalog,
   snap,
   backendPref,
   onBackend,
 }: {
+  /** The site asks for an update token (APP_UPDATE_TOKEN). */
+  tokenRequired: boolean;
   catalog: Catalog;
   snap: EngineSnapshot | null;
   backendPref: BackendPreference;
@@ -96,13 +99,9 @@ export function DataPanel({
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
-          <input
-            className="ui-input"
-            type="password"
-            placeholder="Update token (only if APP_UPDATE_TOKEN is set)"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-          />
+          {tokenRequired && (
+            <input className="ui-input" type="password" placeholder="Update token (required by this site)" value={token} onChange={(e) => setToken(e.target.value)} />
+          )}
           <Button type="submit" variant="primary" disabled={busy || !username || !password}>
             {busy ? "Updating…" : "Download latest catalogue"}
           </Button>

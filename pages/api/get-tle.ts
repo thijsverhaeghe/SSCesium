@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { isAuthorized } from "@/lib/siteAuth";
 import { Located, bundledGeneratedMs, newestBlobCatalog } from "@/lib/catalogStore";
-import { blobConfigured } from "@/lib/privateStore";
+import { blobConfigured, publicBlobAuth } from "@/lib/privateStore";
 
 // Tells the client where to download the catalogue from. The files are large,
 // so they are never proxied through this function. Sources (lib/catalogStore.ts):
@@ -21,7 +21,7 @@ async function fromBlob(): Promise<Located | null> {
     const blobs: { pathname: string; url: string; uploadedAt: Date }[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 10; page++) {
-      const res = await list({ prefix: "tle/", limit: 1000, cursor });
+      const res = await list({ prefix: "tle/", limit: 1000, cursor, ...publicBlobAuth() });
       blobs.push(...res.blobs);
       if (!res.hasMore || !res.cursor) break;
       cursor = res.cursor;

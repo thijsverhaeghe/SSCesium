@@ -32,7 +32,7 @@ import {
 import { Budget, timeoutError } from "./budget";
 import { eusstApiUrl } from "./eusstEndpoints";
 import { FragEvent, fragEventFromApi } from "./fragmentation";
-import { PrivateFolder, blobConfigured, onVercel } from "./privateStore";
+import { PrivateFolder, onVercel, privateBlobAuth, privateBlobConfigured, privateStoreConnected } from "./privateStore";
 
 const TOKEN_URL = "https://portalidp.eusst.eu/realms/EUSST/protocol/openid-connect/token";
 const EVENT_DAYS = 150; // events updated within this many days
@@ -308,11 +308,11 @@ export async function fetchFgReportPdf(token: string, id: string, timeoutMs = PD
 
 export type EusstStorage = "vercel-blob-private" | "vercel-blob-public" | "local-file" | "none";
 
-const hasBlob = blobConfigured;
+const hasBlob = privateBlobConfigured;
 
 async function datasetBlobs() {
   const { list } = await import("@vercel/blob");
-  const { blobs } = await list({ prefix: BLOB_PREFIX, limit: 1000 });
+  const { blobs } = await list({ prefix: BLOB_PREFIX, limit: 1000, ...privateBlobAuth() });
   return blobs
     .filter((b) => b.pathname.includes("/reentry-"))
     .sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
@@ -339,6 +339,7 @@ export async function saveDataset(dataset: EusstDataset): Promise<EusstStorage> 
   const text = JSON.stringify(dataset);
   if (onVercel() && hasBlob()) {
     const { put, del } = await import("@vercel/blob");
+    const auth = privateBlobAuth();
     const stamp = dataset.generated.replace(/[:.]/g, "-");
     let storage: EusstStorage;
     try {
@@ -346,21 +347,24 @@ export async function saveDataset(dataset: EusstDataset): Promise<EusstStorage> 
         access: "private",
         addRandomSuffix: false,
         contentType: "application/json",
+        ...auth,
       });
       storage = "vercel-blob-private";
     } catch (e) {
+      if (privateStoreConnected()) throw e; // never public when a private store is connected
       console.warn("Private blob refused, storing with a random public name:", e instanceof Error ? e.message : e);
       await put(`${BLOB_PREFIX}public/reentry-${stamp}.json`, text, {
         access: "public",
         addRandomSuffix: true,
         contentType: "application/json",
+        ...auth,
       });
       storage = "vercel-blob-public";
     }
     // Keep only the newest few downloads.
     try {
       const old = (await datasetBlobs()).slice(KEEP_BLOBS).map((b) => b.url);
-      if (old.length) await del(old);
+      if (old.length) await del(old, auth);
     } catch (e) {
       console.warn("Could not prune old EU SST blobs:", e instanceof Error ? e.message : e);
     }
@@ -381,7 +385,7 @@ export async function loadDataset(): Promise<{ dataset: EusstDataset | null; sto
     if (!newest) return { dataset: null, storage: "none" };
     const isPrivate = newest.pathname.startsWith(`${BLOB_PREFIX}private/`);
     if (isPrivate) {
-      const r = await get(newest.url, { access: "private", useCache: false });
+      const r = await get(newest.url, { access: "private", useCache: false, ...privateBlobAuth() });
       if (!r || r.statusCode !== 200) throw new Error("Stored EU SST data could not be read");
       const text = await new Response(r.stream).text();
       return { dataset: JSON.parse(text) as EusstDataset, storage: "vercel-blob-private" };
@@ -402,7 +406,7 @@ export async function loadDataset(): Promise<{ dataset: EusstDataset | null; sto
 
 async function pdfBlobs() {
   const { list } = await import("@vercel/blob");
-  const { blobs } = await list({ prefix: PDF_PREFIX, limit: 1000 });
+  const { blobs } = await list({ prefix: PDF_PREFIX, limit: 1000, ...privateBlobAuth() });
   return blobs;
 }
 
@@ -419,11 +423,13 @@ async function storedPdfIds(): Promise<Set<string>> {
 async function storePdf(id: string, bytes: ArrayBuffer): Promise<boolean> {
   if (onVercel() && hasBlob()) {
     const { put } = await import("@vercel/blob");
+    const auth = privateBlobAuth();
     const body = Buffer.from(bytes);
     try {
-      await put(`${PDF_PREFIX}private/${id}.pdf`, body, { access: "private", addRandomSuffix: false, contentType: "application/pdf" });
-    } catch {
-      await put(`${PDF_PREFIX}public/${id}.pdf`, body, { access: "public", addRandomSuffix: true, contentType: "application/pdf" });
+      await put(`${PDF_PREFIX}private/${id}.pdf`, body, { access: "private", addRandomSuffix: false, contentType: "application/pdf", ...auth });
+    } catch (e) {
+      if (privateStoreConnected()) throw e;
+      await put(`${PDF_PREFIX}public/${id}.pdf`, body, { access: "public", addRandomSuffix: true, contentType: "application/pdf", ...auth });
     }
     return true;
   }
@@ -443,7 +449,7 @@ export async function readStoredPdf(id: string): Promise<Buffer | null> {
     if (!blob) return null;
     if (blob.pathname.startsWith(`${PDF_PREFIX}private/`)) {
       const { get } = await import("@vercel/blob");
-      const r = await get(blob.url, { access: "private", useCache: false });
+      const r = await get(blob.url, { access: "private", useCache: false, ...privateBlobAuth() });
       if (!r || r.statusCode !== 200) return null;
       return Buffer.from(await new Response(r.stream).arrayBuffer());
     }
@@ -459,7 +465,7 @@ async function prunePdfs(keep: Set<string>) {
     if (onVercel() && hasBlob()) {
       const { del } = await import("@vercel/blob");
       const old = (await pdfBlobs()).filter((b) => !keep.has(pdfIdOf(b.pathname) ?? "")).map((b) => b.url);
-      if (old.length) await del(old);
+      if (old.length) await del(old, privateBlobAuth());
     } else if (!onVercel() && fs.existsSync(LOCAL_PDF_DIR)) {
       for (const f of fs.readdirSync(LOCAL_PDF_DIR)) {
         const id = /^(\d+)\.pdf$/.exec(f)?.[1];

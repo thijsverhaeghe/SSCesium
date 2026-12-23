@@ -40,7 +40,7 @@ export const REFRESH_MS = 24 * 3600e3;
 // One download must be stored before Vercel stops the function (maxDuration 60 s; see lib/budget.ts).
 const HARD_MS = 48e3; // no Space-Track request runs past this; then the result is stored
 const LATER_BY_MS = 38e3; // later snapshots (optional) are queried only before this
-const QUERY_MS = 30e3; // longest wait for one Space-Track answer
+const QUERY_MS = 30e3; // longest wait for one later snapshot (the satcat and event-window queries get all the time left)
 const PAUSE_MS = 1500; // between two queries
 const TRACK_STEP_MS = 6 * 3600e3; // parents' element sets kept over the event window: at most one per 6 h
 
@@ -72,8 +72,13 @@ export async function loadHistory(eventId: string): Promise<FragHistory | null> 
   if (!isFragEventId(eventId)) return null;
   const buf = await folder.get(fileOf(eventId));
   if (!buf) return null;
-  return JSON.parse(zlib.gunzipSync(buf).toString("utf8")) as FragHistory;
+  // Gzipped as stored; a server that unpacked it on the way is fine too.
+  const gz = buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+  return JSON.parse((gz ? zlib.gunzipSync(buf) : buf).toString("utf8")) as FragHistory;
 }
+
+/** What is in the history folder, random parts masked: for the logs when a stored file cannot be read back. */
+export const historyPathnamesForLog = () => folder.pathnamesForLog();
 
 /**
  * Whether a new download is allowed now: always when nothing is stored; else
@@ -155,7 +160,7 @@ export async function downloadHistory(
     for (const launch of launches) {
       // Every piece of the launch (including decayed ones: their decay date tells whether they were there).
       if (queries) await sleep(PAUSE_MS);
-      const satcatText = await spaceTrackQuery(cookie, `class/satcat/INTLDES/^${launch}/orderby/NORAD_CAT_ID%20asc/format/json`, budget.timeout(QUERY_MS));
+      const satcatText = await spaceTrackQuery(cookie, `class/satcat/INTLDES/^${launch}/orderby/NORAD_CAT_ID%20asc/format/json`, budget.timeout(HARD_MS));
       queries++;
       budget.lap(`satcat ${launch}`);
       let rows: SatcatRow[] = [];
@@ -198,7 +203,7 @@ export async function downloadHistory(
           text = await spaceTrackQuery(
             cookie,
             `class/gp_history/OBJECT_ID/^${launch}/EPOCH/${ymd(w.fromMs)}--${ymd(to + DAY)}/orderby/EPOCH%20asc/format/tle`,
-            budget.timeout(QUERY_MS)
+            budget.timeout(later ? QUERY_MS : HARD_MS)
           );
         } catch (e) {
           // The event window is needed; a slow later snapshot is left for another download.

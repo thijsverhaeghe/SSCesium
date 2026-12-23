@@ -141,7 +141,10 @@ function SignInForm({
   submitText,
   onSubmit,
   note,
+  tokenRequired,
 }: {
+  /** The site asks for an update token (APP_UPDATE_TOKEN): the field is shown only then. */
+  tokenRequired: boolean;
   service: string;
   userKey: string;
   busyText: string;
@@ -185,7 +188,9 @@ function SignInForm({
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
-        <input className="ui-input" type="password" placeholder="Update token (only if this site requires one)" value={token} onChange={(e) => setToken(e.target.value)} />
+        {tokenRequired && (
+          <input className="ui-input" type="password" placeholder="Update token (required by this site)" value={token} onChange={(e) => setToken(e.target.value)} />
+        )}
         <Button type="submit" variant="primary" disabled={busy || !username || !password}>
           {busy ? "Downloading…" : submitText}
         </Button>
@@ -196,7 +201,7 @@ function SignInForm({
   );
 }
 
-async function postJson(url: string, body: object, token: string): Promise<{ ok: boolean; text: string }> {
+async function postJson(url: string, body: object, token: string): Promise<{ ok: boolean; text: string; warn?: boolean }> {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(token ? { "x-update-token": token } : {}) },
@@ -204,14 +209,18 @@ async function postJson(url: string, body: object, token: string): Promise<{ ok:
   });
   const j = await readApiJson(res);
   if (!res.ok) return { ok: false, text: apiMessage(j, `HTTP ${res.status}`) };
-  return { ok: true, text: apiMessage(j, "Done.") };
+  // Stored, but the server could not read it back (see /api/frag-history).
+  return { ok: true, text: apiMessage(j, "Done."), warn: j.readBack === false };
 }
 
 /** Where the orbits of the event come from, and the Space-Track download. */
 function OrbitData({ p, ev }: { p: FragmentationPanelProps; ev: FragEvent }) {
   const h = p.history.file;
   const [open, setOpen] = React.useState(!h);
+  // The server's answer to the last download: kept here, as the form closes while the history reloads.
+  const [result, setResult] = React.useState<{ ok: boolean; text: string; warn?: boolean } | null>(null);
   React.useEffect(() => setOpen(!h && !p.history.loading), [h, p.history.loading, ev.eventId]);
+  React.useEffect(() => setResult(null), [ev.eventId]);
   const tone = h ? "ok" : "warn";
   return (
     <div className={`data-status data-status--${tone}`}>
@@ -237,6 +246,8 @@ function OrbitData({ p, ev }: { p: FragmentationPanelProps; ev: FragEvent }) {
           from Space-Track: the replay, the Gabbard diagram at the event and the sensor reach then use the orbits as they were.
         </p>
       )}
+      {/* Errors stay in the form; a success closes and reloads it, so its answer is shown here. */}
+      {result?.ok && <p className={result.warn ? "ui-warn small" : "ui-ok small"}>{result.text}</p>}
       {p.history.error && <p className="small ui-warn">{p.history.error}</p>}
       {open && (
         <div className="data-status__form">
@@ -258,12 +269,14 @@ function OrbitData({ p, ev }: { p: FragmentationPanelProps; ev: FragEvent }) {
             />
           )}
           <SignInForm
+            tokenRequired={p.state.updateTokenRequired}
             service="Space-Track"
             userKey={ST_USER_KEY}
             busyText="Downloading this event's element sets from Space-Track… (up to a minute)"
             submitText={h ? "Download again from Space-Track" : "Download from Space-Track"}
             onSubmit={async ({ username, password, token }) => {
               const r = await postJson("/api/frag-history", { eventId: ev.eventId, username, password }, token);
+              setResult(r);
               if (r.ok) p.onHistoryDownloaded();
               return r;
             }}
@@ -311,6 +324,7 @@ function Reports({ p, ev }: { p: FragmentationPanelProps; ev: FragEvent }) {
           {downloading === r.id && !stored.has(r.id) && (
             <div className="frag-report__form">
               <SignInForm
+                tokenRequired={p.state.updateTokenRequired}
                 service="EU SST"
                 userKey={EU_USER_KEY}
                 busyText="Downloading the report from EU SST…"

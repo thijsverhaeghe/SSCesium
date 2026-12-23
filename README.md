@@ -224,9 +224,10 @@ products). Signing in uses EU SST's OAuth2 password grant: the application is id
   most 4 per update) and stores it with the data. Opening a report serves the stored copy and
   never calls EU SST; a report that is not stored yet comes with the next update. Reports no
   longer referenced are deleted.
-- **Storage.** Vercel Blob, private (`eusst/private/…`, PDFs under `eusst-pdf/`); if the store
-  does not support private blobs, a public blob with a random name that is only served
-  through `/api/eusst-data` and `/api/eusst-report`. Locally: `data/eusst-reentry.json` and
+- **Storage.** Vercel Blob, private (`eusst/private/…`, PDFs under `eusst-pdf/`), in the
+  private store if one is connected (see *Deploying on Vercel*); in a public store, a public
+  blob with a random name that is only served through `/api/eusst-data` and
+  `/api/eusst-report`. Locally: `data/eusst-reentry.json` and
   `data/eusst-pdf/`, which are git-ignored. **EU SST data must never be
   committed** (this repository is public).
 - **Terms.** Everyone with the site password sees the data. Check that your EU SST user terms
@@ -374,17 +375,30 @@ that does it has nowhere else to write. Checklist:
 
 1. **Blob store.** Project → *Storage* → create or connect a Blob store, for the
    *Production* environment (and *Preview* if previews should store too). Connecting adds
-   `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` to the project's environment variables.
-2. **EU SST.** Project → *Settings* → *Environment Variables*: `EUSST_CLIENT_ID` (and
+   `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` to the project's environment variables. This
+   store must be **public**: the browser loads the catalogue (`tle/`) straight from it.
+2. **Private store** (recommended). A store's access mode is fixed when it is created, and
+   a public store cannot hold private blobs: the EU SST data, its reports (LIMITE) and the
+   fragmentation histories then go into the public store under unguessable names. To keep
+   them private: *Storage* → *Create* → *Blob*, access **Private**, connect it to the project
+   with the **custom environment variable prefix `PRIVATE_BLOB`**, and tick *Add a read-write
+   token env var*. *Settings* → *Environment Variables* should then list
+   `PRIVATE_BLOB_READ_WRITE_TOKEN` (or `PRIVATE_BLOB_STORE_ID`); if the names differ, add
+   `PRIVATE_BLOB_READ_WRITE_TOKEN` yourself with the private store's read-write token. All
+   private data then goes to that store, never to the public one. After the redeploy: run an
+   EU SST update, download the Space-Track histories again, and delete the old copies in the
+   public store (`eusst/`, `eusst-pdf/`, `eusst-fg-pdf/`, `frag/`; keep `tle/`).
+3. **EU SST.** Project → *Settings* → *Environment Variables*: `EUSST_CLIENT_ID` (and
    `EUSST_CLIENT_SECRET` if the client has one) for *Production*.
-3. **Redeploy** after any change to the store or the variables (*Deployments* → latest →
+4. **Redeploy** after any change to the store or the variables (*Deployments* → latest →
    *Redeploy*): a deployment keeps the variables it was built with.
-4. **Check.** Run an update on the site, then *Storage* → the Blob store → *Browser*:
+5. **Check.** Run an update on the site, then *Storage* → the Blob store → *Browser*:
    `eusst/private/reentry-<time>.json` (or `eusst/public/…`) is the dataset, with the
    fragmentation events in its `fg` list; `eusst-fg-pdf/` holds the fragmentation reports
    and `frag/` the Space-Track histories. *Logs* (filter on `/api/eusst-update` or
    `/api/frag-history`) shows one line per download: where it was stored, the counts, and
-   how long each step took. No account details are logged.
+   how long each step took. No account details are logged. A history that was stored but
+   cannot be read back is logged as `stored … but not readable`, with the folder's paths.
 
 **Time limit.** A function on Hobby stops after 60 s (`maxDuration` in each route); what it
 had not stored by then is lost, and the browser shows that the server was stopped. The EU
@@ -407,10 +421,11 @@ settings on Vercel.
 | --- | --- |
 | `NEXT_PUBLIC_TILES_URL` | Prefix of an XYZ tile server, e.g. `https://{s}.tile.openstreetmap.org/`. Enables the *Street map* base map |
 | `NEXT_PUBLIC_CESIUM_TOKEN` | Cesium ion token. Enables the *Satellite* base map, which is then the default. Without a token, or if ion fails to load, the viewer uses Natural Earth |
+| `PRIVATE_BLOB_READ_WRITE_TOKEN` or `PRIVATE_BLOB_STORE_ID` | A private Blob store for the EU SST data, reports and fragmentation histories, connected with the prefix `PRIVATE_BLOB` (see *Deploying on Vercel*). Without it they go to the default store |
 | `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` | Vercel Blob, where everything downloaded on the live site is stored (catalogue, EU SST data, reports, fragmentation histories). Vercel sets one of them when a Blob store is connected to the project: older connections set the token, newer ones only the store id (the functions then sign in with the deployment's OIDC token). Without either, nothing downloaded on Vercel is kept (see *Deploying on Vercel*) |
 | `SITE_PASSWORD` | Turns on the site-wide password (see *Password protection*) |
 | `SITE_SESSION_SECRET` | Optional extra secret mixed into the session signature. Use a long random string |
-| `APP_UPDATE_TOKEN` | If set, every download (`/api/update-tle`, `/api/eusst-update`, `/api/frag-history`, `/api/frag-report`) requires this value in the *Update token* field (`x-update-token` header) |
+| `APP_UPDATE_TOKEN` | If set, every download (`/api/update-tle`, `/api/eusst-update`, `/api/frag-history`, `/api/frag-report`) requires this value in the *Update token* field (`x-update-token` header). The field is shown only when it is set |
 | `EUSST_CLIENT_ID` | EU SST API client id. Required for EU SST updates |
 | `EUSST_CLIENT_SECRET` | EU SST API client secret, if the client has one |
 | `EUSST_USERNAME`, `EUSST_PASSWORD` | Optional EU SST account on the server, used only by the scheduled refresh (with `CRON_SECRET`). Use a dedicated service account, not a personal one. Locally they can be left out |

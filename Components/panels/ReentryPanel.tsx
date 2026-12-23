@@ -36,6 +36,8 @@ export interface EusstState {
   clientConfigured: boolean;
   /** False when the server has nowhere to keep an update (on Vercel without a Blob store). */
   storageConfigured: boolean;
+  /** The site asks for an update token (APP_UPDATE_TOKEN) with each download. */
+  updateTokenRequired: boolean;
   minUpdateMinutes: number;
   nextUpdateMs: number | null;
   scheduledRefresh: boolean;
@@ -421,6 +423,12 @@ export function EusstDataStatus({
       {open && (
         <div className="data-status__form">
           {!state.clientConfigured && <Note tone="warn">EUSST_CLIENT_ID is not set on the server: EU SST updates are unavailable.</Note>}
+          {state.storage === "vercel-blob-public" && (
+            <Note tone="warn">
+              The EU SST data is kept in a public Blob store, under unguessable names that are never shown. Connect a private store for it (README: Deploying on
+              Vercel).
+            </Note>
+          )}
           {!state.storageConfigured && (
             <Note tone="warn">
               This server has no Vercel Blob store connected, so an update could not be kept: connect one to the project (Vercel: Storage) and redeploy.
@@ -450,7 +458,9 @@ export function EusstDataStatus({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
-            <input className="ui-input" type="password" placeholder="Update token (only if this site requires one)" value={token} onChange={(e) => setToken(e.target.value)} />
+            {state.updateTokenRequired && (
+              <input className="ui-input" type="password" placeholder="Update token (required by this site)" value={token} onChange={(e) => setToken(e.target.value)} />
+            )}
             <Button type="submit" variant="primary" disabled={busy || !username || !password || !state.clientConfigured || !!waitUntil}>
               {busy ? "Updating…" : "Download with my EU SST account"}
             </Button>

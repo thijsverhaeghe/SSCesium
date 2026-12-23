@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { isAuthorized } from "@/lib/siteAuth";
 import { loadDataset } from "@/lib/eusstServer";
-import { MIN_GAP_MS, downloadHistory, lastDownloadMs, loadHistory, redownloadCheck, storedHistoryIndex } from "@/lib/fragHistoryServer";
+import { MIN_GAP_MS, downloadHistory, historyPathnamesForLog, lastDownloadMs, loadHistory, redownloadCheck, storedHistoryIndex } from "@/lib/fragHistoryServer";
 import { fmtInt } from "@/lib/format";
 import { isFragEventId } from "@/lib/fragmentation";
 import { NO_STORAGE_MESSAGE, storageAvailable } from "@/lib/privateStore";
@@ -57,11 +57,27 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         storage,
       });
     }
+    // Read it back the way the Fragmentations tab will, so that a storage problem shows here.
+    let readBack: string | null = null;
+    try {
+      if (!(await loadHistory(eventId))) readBack = "not found in the store";
+    } catch (e) {
+      readBack = e instanceof Error ? e.message : String(e);
+    }
+    if (readBack) {
+      const paths = await historyPathnamesForLog().catch(() => []);
+      console.warn(`frag-history ${eventId}: stored (${storage}) but not readable: ${readBack}; frag/ holds ${paths.join(", ") || "nothing"}`);
+    }
     return res.status(200).json({
       message: `Stored: ${fmtInt(history.catalogued)} catalogued pieces of ${history.launches.join(", ")}, ${fmtInt(withSets)} with element sets around the event (${queries} Space-Track queries)${
               skipped.length ? `; ${skipped.length} later snapshot${skipped.length > 1 ? "s" : ""} skipped for time, download again tomorrow for ${skipped.length > 1 ? "them" : "it"}` : ""
-            }.`,
+            }.${
+              readBack
+                ? ` But reading it back failed (${readBack}): the tab may keep showing today's catalogue. Reload the page in a minute; if it persists, see the function logs.`
+                : ""
+            }${storage === "vercel-blob-public" ? " (Kept in the public Blob store under an unguessable name: connect a private store, see the README.)" : ""}`,
       storage,
+      readBack: !readBack,
       downloaded: history.downloaded,
     });
   } catch (error) {
