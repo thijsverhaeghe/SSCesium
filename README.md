@@ -3,7 +3,8 @@
 A browser viewer for the full Space-Track catalogue. Every object is propagated with
 SGP4 on the GPU ([sgp4.gl](https://github.com/Kayhan-Space/sgp4gl)) and drawn as a dot
 on a CesiumJS globe. Six scenarios share the same catalogue, filters and display settings:
-the whole catalogue, the optical sensor at Utsteinen, Antarctica (station 818), overflights
+the whole catalogue, the optical sensor at Utsteinen, Antarctica (station 818), or a proposed
+LEO radar at Elsenborn, Belgium, overflights
 of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO belt.
 
 ![Viewer](./demo.png)
@@ -13,7 +14,10 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
 ### Scenarios (bar at the top)
 
 - **Catalogue.** All objects, with the filters of the Objects tab.
-- **Utsteinen sensor.** The field of regard (FOR) of the zenith-pointing sensor and the
+- **Sensors.** Two sensors, chosen at the top of the tab: the optical sensor at Utsteinen,
+  Antarctica (the priority sensor and the default), and a proposed LEO radar at Camp
+  Elsenborn, Belgium (see *Radar model* below). Each keeps its own settings; switching
+  starts the coverage simulation over. The field of regard (FOR) of the zenith-pointing sensor and the
   colouring simulation, with an optional simple orbit determination (OD) and uncertainty
   ellipsoids. The model is described below. The time bar shows when the site is dark.
   *Only observed objects* hides everything the sensor has not detected. The orbits of the
@@ -200,6 +204,53 @@ Things to keep in mind:
   worker pool by itself; the badge then reads `CPU ×N (> 69 d from epoch)`.
 - **Old catalogue.** When the catalogue is more than 14 days old, the clock starts at the
   catalogue epoch and a banner says so. Download a fresh catalogue in the Data tab.
+
+### Radar model (proposed design, indicative)
+
+A second sensor for the Sensor tab: a Belgian LEO radar in the budget class of about
+€10 million. Its geometry and noise are those of the land-based NLD sensor in the AS27
+capstone sensor list (841, SMART-L MM LB) and of the list's modelling assumptions; its
+sensitivity is set for the budget. Everything else in the tab works as for the optical
+sensor: coverage simulation, sensor reach, OD, uncertainty ellipsoids, display.
+
+| Item | Value / assumption |
+| --- | --- |
+| Site | ELS Elsenborn, BEL, station 819 (placeholder): Camp Elsenborn, Army training area of 28 km² on the Hautes Fagnes plateau, lat 50.4737°, lon 6.2196°, 564 m |
+| Design | S-band (~3 GHz) active phased array on a two-axis positioner: surveillance by electronic scan, tracking of cued objects ("stare and chase") |
+| Coverage | Azimuth 0–360°, elevation 15–85°, range 100–2,000 km (AS27: NLD land-based radar; zenith cone of 90° half-angle with elevation limits 15–85°) |
+| Detection | Inside the coverage, day and night (no darkness or sunlight condition), and RCS ≥ 0.01 m² × (range / 1,000 km)⁴, i.e. about a 10 cm object at 1,000 km, 0.16 m² at 2,000 km |
+| RCS | From Space-Track's size class, the middle of each class: small 0.03 m², medium 0.3 m², large 3 m², not given 0.1 m². A small object is then detected out to about 1,300 km, the others over the whole window |
+| OD | As the optical sensor, with range and angle measurements: range σ 25 m, angles σ 0.003° (AS27 noise parameters; the biases, 20 m and 0.0025°, are not modelled) |
+
+**Why these numbers.**
+
+- **Sensitivity at this budget.** Greece's LEO tracking radar (HSTR, Greece's contribution
+  to EU SST) was a €9.9 million ESA contract, specified for a 2.5 cm object at 1,000 km. It
+  tracks one object at a time.
+- **Surveillance radars cost more.** A radar that also surveys costs more for the same
+  sensitivity:
+  - Germany's GESTRA (L-band phased arrays, surveillance below 3,000 km) had €25 million
+    of development funding.
+  - Look Up's S-band SORASYS radars claim objects under 10 cm in LEO up to 2,000 km. Two
+    of them in Tahiti are a €30 million investment.
+- **The NLD sensor itself is out of scale.** SMART-L MM is a multi-mission air
+  surveillance and ballistic-missile-defence radar with a space mode, far above €10 million.
+- **The chosen figure.** About 10 cm at 1,000 km is therefore a moderate figure for a
+  €10 million surveillance-and-tracking radar.
+
+**Why Elsenborn.**
+
+- **Military land.** It is military-owned land with a perimeter, away from towns and
+  airports, which keeps the radar's exclusion zone and interference with air traffic radars
+  small.
+- **Open horizon.** It sits high on the plateau (one of the highest places in Belgium).
+- **Close to German radars.** It is about 65 km from TIRA (Wachtberg) and 100 km from
+  GESTRA (Koblenz), so joint campaigns and cross-calibration with the German radars are
+  practical.
+
+The alternative is Glons, the former air-defence radar site of the Control and Reporting
+Centre (radar stopped in 2015, the centre moved to Beauvechain), which would reuse a military
+radar site but is closer to Liège.
 
 ## EU SST re-entry data
 

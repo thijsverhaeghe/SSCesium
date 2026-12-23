@@ -1,14 +1,18 @@
-// Ground-based optical sensor simulation: decides, at discrete epochs, which
-// catalogue objects the sensor could detect, and accumulates the "observed"
-// state and an indicative orbit-determination covariance per object.
+// Ground-based sensor simulation: decides, at discrete epochs, which catalogue
+// objects the sensor could detect, and accumulates the "observed" state and an
+// indicative orbit-determination covariance per object.
 //
-// Detection = inside the field of regard (zenith-centred cone) AND inside the
-// sensor's range limits AND site dark enough AND object sunlit AND not hidden
-// by the Earth AND brighter than the (streak-dependent) limiting magnitude.
+// Optical: detection = inside the field of regard (zenith-centred cone, between
+// the elevation limits) AND inside the sensor's range limits AND site dark enough
+// AND object sunlit AND not hidden by the Earth AND brighter than the
+// (streak-dependent) limiting magnitude.
+// Radar: the same geometry, day and night, AND the object's radar cross-section
+// above what the radar detects at that range (lib/radar.ts).
 
 import { ARCSEC, DEG, GroundSite, R_EARTH, SiteState, makeGroundSite, siteState } from "./astro";
 import type { SpaceObject } from "./catalog";
-import { DEFAULT_OD, OdConfig, angleUpdate, initCovariance, positionSigmaAfter, propagateCovariance } from "./od";
+import { DEFAULT_OD, OdConfig, angleUpdate, initCovariance, positionSigmaAfter, propagateCovariance, rangeUpdate } from "./od";
+import { BEL_LEO_RADAR, RadarConfig, minDetectableRcs, rcsForSize } from "./radar";
 import {
   DELTA_RHO_500,
   TelescopeConfig,
@@ -24,6 +28,8 @@ export interface SiteConfig {
   operator: string;
   abbreviation: string;
   name: string;
+  /** Where it is, for titles: "Utsteinen, Antarctica". */
+  place: string;
   phenomenology: string;
   latDeg: number;
   lonDeg: number;
@@ -38,6 +44,7 @@ export const UTSTEINEN: SiteConfig = {
   operator: "BEL",
   abbreviation: "UTS",
   name: "Utsteinen",
+  place: "Antarctica",
   phenomenology: "optical",
   latDeg: -71.95,
   lonDeg: 23.35,
@@ -46,31 +53,84 @@ export const UTSTEINEN: SiteConfig = {
   maxRangeKm: 40000,
 };
 
+/**
+ * Proposed Belgian LEO radar at Camp Elsenborn (Army training area, Hautes Fagnes, 564 m).
+ * Range window, elevation limits and measurement noise as the land-based NLD SMART-L MM
+ * sensor (841) in the AS27 sensor list; station number 819 is a placeholder.
+ */
+export const ELSENBORN: SiteConfig = {
+  stationNumber: "819",
+  operator: "BEL",
+  abbreviation: "ELS",
+  name: "Elsenborn",
+  place: "Belgium",
+  phenomenology: "radar",
+  latDeg: 50.4737,
+  lonDeg: 6.2196,
+  elevationM: 564,
+  minRangeKm: 100,
+  maxRangeKm: 2000,
+};
+
 export type PointingMode = "for" | "staring";
+export type SensorKind = "optical" | "radar";
 
 export interface SensorConfig {
+  kind: SensorKind;
   site: SiteConfig;
-  mode: PointingMode; // "for": zenith-centred field of regard; "staring": telescope FOV fixed at zenith
+  mode: PointingMode; // "for": zenith-centred field of regard; "staring": telescope FOV fixed at zenith (optical)
   minElevationDeg: number;
+  /** Highest elevation observed (a tracking mount's keyhole at the zenith); 90 for none. */
+  maxElevationDeg: number;
   maxSunElevationDeg: number; // site darkness; 90 disables the constraint
   requireSunlit: boolean;
   usePhotometry: boolean;
   cadenceS: number; // simulated time between detection opportunities
   telescope: TelescopeConfig;
+  radar: RadarConfig;
   od: OdConfig;
 }
 
 export const DEFAULT_SENSOR: SensorConfig = {
+  kind: "optical",
   site: UTSTEINEN,
   mode: "for",
   minElevationDeg: 15,
+  maxElevationDeg: 90,
   maxSunElevationDeg: -12,
   requireSunlit: true,
   usePhotometry: true,
   cadenceS: 10,
   telescope: DELTA_RHO_500,
+  radar: BEL_LEO_RADAR,
   od: DEFAULT_OD,
 };
+
+/**
+ * The radar at Elsenborn. Elevation 15-85° and the noise (range 25 m, angles 0.003°) are the
+ * AS27 modelling assumptions for the NLD land-based radar; no darkness or sunlight condition.
+ */
+export const RADAR_SENSOR: SensorConfig = {
+  kind: "radar",
+  site: ELSENBORN,
+  mode: "for",
+  minElevationDeg: 15,
+  maxElevationDeg: 85,
+  maxSunElevationDeg: 90,
+  requireSunlit: false,
+  usePhotometry: false,
+  cadenceS: 10,
+  telescope: DELTA_RHO_500,
+  radar: BEL_LEO_RADAR,
+  od: { ...DEFAULT_OD, angularSigmaArcsec: 0.003 * 3600, rangeSigmaKm: 0.025 },
+};
+
+export type SensorId = "utsteinen" | "elsenborn";
+/** The sensors of the Sensor tab; Utsteinen first, the default. */
+export const SENSORS: { id: SensorId; label: string; config: SensorConfig }[] = [
+  { id: "utsteinen", label: "Utsteinen · optical", config: DEFAULT_SENSOR },
+  { id: "elsenborn", label: "Elsenborn · radar", config: RADAR_SENSOR },
+];
 
 /** R_earth + 20 km, as in ASTRA-Net's eclipse/occlusion tests. */
 const R_SHADOW = R_EARTH + 20;
@@ -93,6 +153,7 @@ export class SensorSimulation {
 
   // Per-object static properties
   private readonly brightness: Float32Array; // 4 * albedo * area
+  private readonly rcs: Float32Array; // m², from the RCS size class (radar)
   private readonly meanMotion: Float64Array; // rad/s
 
   // Per-object observation state
@@ -119,9 +180,11 @@ export class SensorSimulation {
     this.telescope = buildTelescopeModel(config.telescope);
     this.ground = makeGroundSite(config.site.latDeg, config.site.lonDeg, config.site.elevationM / 1000);
     this.brightness = new Float32Array(this.n);
+    this.rcs = new Float32Array(this.n);
     this.meanMotion = new Float64Array(this.n);
     for (const o of objects) {
       this.brightness[o.index] = 4 * albedoForType(o.type) * areaForRcs(o.rcs);
+      this.rcs[o.index] = rcsForSize(o.rcs);
       this.meanMotion[o.index] = (o.meanMotion * 2 * Math.PI) / 86400;
     }
     this.observed = new Uint8Array(this.n);
@@ -162,9 +225,21 @@ export class SensorSimulation {
 
   /** Half-angle (rad) of the zenith-centred cone the sensor can look into. */
   coneHalfAngle(): number {
-    return this.config.mode === "for"
+    return this.config.mode === "for" || this.config.kind === "radar"
       ? (90 - this.config.minElevationDeg) * DEG
       : this.telescope.fovEquivalentRadiusDeg * DEG;
+  }
+
+  /** Half-angle (rad) of the cone around the zenith the sensor cannot look into (0: none). */
+  innerConeAngle(): number {
+    return this.config.maxElevationDeg < 90 ? (90 - this.config.maxElevationDeg) * DEG : 0;
+  }
+
+  readonly isRadar = () => this.config.kind === "radar";
+
+  /** RCS assumed for object i (m²). */
+  rcsOf(i: number): number {
+    return this.rcs[i];
   }
 
   /**
@@ -178,13 +253,18 @@ export class SensorSimulation {
     for (const i of this.detectedList) this.detectedNow[i] = 0;
     this.detectedList = [];
 
-    const dark = sunElevationDeg <= cfg.maxSunElevationDeg;
+    const radar = cfg.kind === "radar";
+    const dark = radar || sunElevationDeg <= cfg.maxSunElevationDeg;
     if (!dark) {
       this.last = { epochMs, siteCondition: "daylight", sunElevationDeg, detected: 0, newlyObserved: 0 };
       return this.last;
     }
 
     const cosCone = Math.cos(this.coneHalfAngle());
+    const inner = this.innerConeAngle();
+    const cosInner = inner > 0 ? Math.cos(inner) : 2; // above this cosine: inside the zenith keyhole
+    const radarCfg = radar && cfg.radar.useSensitivity ? cfg.radar : null;
+    const rangeSigma = radar ? cfg.od.rangeSigmaKm : 0;
     const minR = cfg.site.minRangeKm;
     const maxR = cfg.site.maxRangeKm;
     const sx = s.r[0], sy = s.r[1], sz = s.r[2];
@@ -212,13 +292,19 @@ export class SensorSimulation {
       const rho = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (rho < minR || rho > maxR) continue;
       // Angle from zenith
-      if ((dx * ux + dy * uy + dz * uz) / rho < cosCone) continue;
+      const cosZen = (dx * ux + dy * uy + dz * uz) / rho;
+      if (cosZen < cosCone || cosZen > cosInner) continue;
       // Earth line-of-sight occlusion (only relevant for very low cones)
       const losDotDown = -(dx * sx + dy * sy + dz * sz) / (rho * rSite);
       if (losDotDown > cosMaxObs && rho > horizonDist) continue;
 
       const r = Math.sqrt(x * x + y * y + z * z);
-      if (cfg.requireSunlit) {
+      if (radarCfg) {
+        // Radar equation: the smallest RCS detected grows with range^4.
+        const minRcs = minDetectableRcs(radarCfg, rho);
+        if (this.rcs[i] < minRcs) continue;
+      }
+      if (!radar && cfg.requireSunlit) {
         // Earth disc (R+20 km) covers the Sun as seen from the object
         const cosSunEarth = -(x * kx + y * ky + z * kz) / r;
         const ratio = R_SHADOW / r;
@@ -226,7 +312,7 @@ export class SensorSimulation {
       }
 
       let mag = 0;
-      if (cfg.usePhotometry) {
+      if (!radar && cfg.usePhotometry) {
         // Phase angle between object->Sun and object->observer
         const cosPhi = -(dx * kx + dy * ky + dz * kz) / rho;
         const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
@@ -255,7 +341,7 @@ export class SensorSimulation {
       this.lastSeenMs[i] = epochMs;
       this.detections[i]++;
 
-      if (od) this.odUpdate(i, epochMs, x, y, z, pv[o + 3], pv[o + 4], pv[o + 5], dx / rho, dy / rho, dz / rho, rho * angSigma);
+      if (od) this.odUpdate(i, epochMs, x, y, z, pv[o + 3], pv[o + 4], pv[o + 5], dx / rho, dy / rho, dz / rho, rho * angSigma, rangeSigma);
     }
 
     this.last = {
@@ -280,7 +366,8 @@ export class SensorSimulation {
     lx: number,
     ly: number,
     lz: number,
-    sigmaKm: number
+    sigmaKm: number,
+    rangeSigmaKm: number
   ) {
     const P = this.cov!;
     const T = this.covTimeMs!;
@@ -304,7 +391,11 @@ export class SensorSimulation {
     const tx = hy * rz - hz * ry;
     const ty = hz * rx - hx * rz;
     const tz = hx * ry - hy * rx;
-    angleUpdate(P, off, lx * rx + ly * ry + lz * rz, lx * tx + ly * ty + lz * tz, lx * hx + ly * hy + lz * hz, sigmaKm);
+    const ur = lx * rx + ly * ry + lz * rz;
+    const ut = lx * tx + ly * ty + lz * tz;
+    const un = lx * hx + ly * hy + lz * hz;
+    angleUpdate(P, off, ur, ut, un, sigmaKm);
+    if (rangeSigmaKm > 0) rangeUpdate(P, off, ur, ut, un, rangeSigmaKm);
   }
 
   /** RSS 1-sigma position uncertainty (km) of object i at time ms, or NaN if no OD yet. */

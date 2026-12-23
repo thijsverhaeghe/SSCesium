@@ -28,6 +28,7 @@ import {
 import { eigenSym3, positionCovarianceAfter } from "./od";
 import type { BackendPreference, Propagator } from "./propagator";
 import type { OverlayFrame, ScenarioId, ScenarioOverlay } from "./scenarios/types";
+import { minDetectableRcs } from "./radar";
 import { SensorConfig, SensorSimulation } from "./sensor";
 import { installFast2dPointProjection, keepPointBuffersStreaming } from "./cesiumPerf";
 import { FROZEN_EXTRA_REV, LIVE_EXTRA_REV, OrbitBuild, OrbitLayer } from "./orbitLayer";
@@ -104,6 +105,9 @@ export interface SelectedDetails {
   sunlit: boolean;
   phaseDeg: number;
   magnitude: number;
+  /** Radar: RCS assumed for the object, and the smallest the radar detects at its range (m²); NaN for a telescope. */
+  rcsM2: number;
+  minRcsM2: number;
   observed: boolean;
   detectedNow: boolean;
   detections: number;
@@ -197,6 +201,7 @@ const ALT_RINGS: { km: number; label: string }[] = [
 ];
 
 const C_ACCENT = Cesium.Color.fromCssColorString("#4cc9f0");
+const fmtRangeKm = (km: number) => `${km.toLocaleString("en-US", { maximumFractionDigits: 0 })} km`;
 const C_SELECT = Cesium.Color.fromCssColorString("#7df9ff");
 const KEY_UNOBSERVED = pack(UNOBSERVED);
 const KEY_OBSERVED = pack(OBSERVED);
@@ -1342,8 +1347,10 @@ export class SceneEngine {
     this.sensor.configure(cfg);
     this.ground = this.sensor.ground;
     if (
+      prev.kind !== cfg.kind ||
       prev.mode !== cfg.mode ||
       prev.minElevationDeg !== cfg.minElevationDeg ||
+      prev.maxElevationDeg !== cfg.maxElevationDeg ||
       prev.site !== cfg.site ||
       prev.telescope !== cfg.telescope
     ) {
@@ -1424,6 +1431,7 @@ export class SceneEngine {
     if (!this.sensorDisplay.showFor) return;
 
     const half = sensor.coneHalfAngle();
+    const keyhole = sensor.innerConeAngle(); // around the zenith, not observed (0: none)
     const range = Math.min(this.sensorDisplay.forRangeKm, site.maxRangeKm) * 1000;
     const inner = Math.min(site.minRangeKm * 1000, range * 0.5);
     this.forEntities.push(
@@ -1432,7 +1440,7 @@ export class SceneEngine {
         ellipsoid: {
           radii: new Cesium.Cartesian3(range, range, range),
           innerRadii: new Cesium.Cartesian3(inner, inner, inner),
-          minimumCone: 0,
+          minimumCone: keyhole,
           maximumCone: half,
           material: C_ACCENT.withAlpha(0.09),
           outline: false,
@@ -1468,17 +1476,26 @@ export class SceneEngine {
     }
 
     if (!this.sensorDisplay.showRings) return;
-    // Where the FOR boundary cuts reference altitude shells.
+    // Where the FOR boundary cuts reference altitude shells: at the lowest elevation, or
+    // nearer the zenith where the maximum range is reached first (a radar's 2,000 km).
     const r0 = Math.hypot(site0[0], site0[1], site0[2]);
+    const maxR = site.maxRangeKm;
+    let labelled = 0; // labels step 24° in azimuth, apart where range-limited rings nearly coincide
     for (const ring of ALT_RINGS) {
       const R = 6378.137 + ring.km;
+      // Elevation at which the shell is at the maximum range (spherical geometry).
+      const sinAtMax = (R * R - r0 * r0 - maxR * maxR) / (2 * r0 * maxR);
+      if (sinAtMax > 1) continue; // the shell is beyond the range window everywhere
+      const elEdge = Math.max(Math.PI / 2 - half, Math.asin(Math.max(-1, sinAtMax)));
+      if (elEdge > Math.PI / 2 - keyhole) continue;
+      const rangeLimited = elEdge > Math.PI / 2 - half + 1e-3;
       const pts: Cesium.Cartesian3[] = [];
       let ok = true;
       for (let a = 0; a <= 360; a += 3) {
-        const d = dir(a * DEG, half);
+        const d = dir(a * DEG, Math.PI / 2 - elEdge);
         const b = site0[0] * d[0] + site0[1] * d[1] + site0[2] * d[2];
         const s = -b + Math.sqrt(b * b - (r0 * r0 - R * R));
-        if (!(s >= site.minRangeKm && s <= site.maxRangeKm)) {
+        if (!(s >= site.minRangeKm && s <= maxR * 1.005)) {
           ok = false;
           break;
         }
@@ -1494,8 +1511,8 @@ export class SceneEngine {
         }),
       });
       this.forLabels.add({
-        position: pts[0],
-        text: `FOR @ ${ring.label}`,
+        position: pts[(labelled++ * 8) % pts.length],
+        text: `FOR @ ${ring.label}${rangeLimited ? ` (${fmtRangeKm(maxR)} range)` : ""}`,
         font: "500 11px system-ui, sans-serif",
         fillColor: Cesium.Color.fromCssColorString("#ffd166"),
         showBackground: true,
@@ -2209,8 +2226,10 @@ export class SceneEngine {
       return;
     }
     const center = Cesium.Cartesian3.fromDegrees(site.lonDeg, site.latDeg, 0);
+    // Far enough to see the field of regard: a radar's reaches 2,000 km, a telescope's GEO.
+    const distance = Math.min(1.6e7, Math.max(6e6, site.maxRangeKm * 4000));
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 1), {
-      offset: new Cesium.HeadingPitchRange(0, -40 * DEG, 1.6e7),
+      offset: new Cesium.HeadingPitchRange(0, -40 * DEG, distance),
       duration: 1.8,
     });
   }
@@ -2270,6 +2289,7 @@ export class SceneEngine {
       const fixed = this.selectedFixedPosition()!;
       const carto = Cesium.Cartographic.fromCartesian(fixed);
       const geo = sensor.geometry(this.displayMs, st[0], st[1], st[2], sensor.brightnessTerm(i));
+      const radar = sensor.config.kind === "radar";
       selected = {
         index: i,
         altitudeKm: carto ? carto.height / 1000 : NaN,
@@ -2281,6 +2301,8 @@ export class SceneEngine {
         sunlit: geo.sunlit,
         phaseDeg: geo.phaseDeg,
         magnitude: geo.magnitude,
+        rcsM2: radar ? sensor.rcsOf(i) : NaN,
+        minRcsM2: radar ? minDetectableRcs(sensor.config.radar, geo.rangeKm) : NaN,
         observed: !!sensor.observed[i],
         detectedNow: !!sensor.detectedNow[i],
         detections: sensor.detections[i],
@@ -2311,7 +2333,8 @@ export class SceneEngine {
         observed: sensor?.observedCount ?? 0,
         detectedNow: sensor?.detectedList.length ?? 0,
         siteSunElevationDeg: sunEl,
-        siteDark: sensor ? sunEl <= sensor.config.maxSunElevationDeg : false,
+        // "Can observe": a radar always can.
+        siteDark: sensor ? sensor.config.kind === "radar" || sunEl <= sensor.config.maxSunElevationDeg : false,
         coverage: total > 0 ? this.sampledMs / total : 1,
         lagS: this.lagMs / 1000,
         epochs: this.epochs,

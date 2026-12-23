@@ -1,7 +1,8 @@
 import React from "react";
 import { MAX_OBSERVED_TRACKS, type EllipsoidMode, type EngineSnapshot, type OrbitMode, type SensorDisplaySettings, type TrackStyle } from "@/lib/engine";
 import { buildTelescopeModel } from "@/lib/photometry";
-import type { PointingMode, SensorConfig } from "@/lib/sensor";
+import { detectionRangeKm, minDetectableRcs, rcsForSize, sphereDiameterCm } from "@/lib/radar";
+import { SENSORS, type PointingMode, type SensorConfig, type SensorId } from "@/lib/sensor";
 import { describeReach, type ReachCriterion, type ReachView } from "@/lib/sensorReach";
 import { fmtDeg, fmtDuration, fmtInt, fmtKm, fmtSigma, fmtUtc } from "@/lib/format";
 import { Button, Field, KeyValue, Note, Section, Segmented, Slider, Stat, Toggle } from "../ui/controls";
@@ -26,6 +27,26 @@ export interface ReachProps {
 }
 
 const REACH_WORDS: Record<ReachCriterion, string> = { for: "in the field of regard", model: "detectable", observed: "observed" };
+
+/** Which sensor the Sensor tab (and the sensor reach screens) use. */
+export function SensorSwitch({ value, onChange }: { value: SensorId; onChange: (id: SensorId) => void }) {
+  return (
+    <Field label="Sensor">
+      <Segmented<SensorId>
+        value={value}
+        onChange={onChange}
+        options={SENSORS.map((x) => ({
+          value: x.id,
+          label: x.label,
+          title: x.config.kind === "radar" ? "Proposed LEO radar at Camp Elsenborn, Belgium" : "Optical sensor at Utsteinen, Antarctica (priority)",
+        }))}
+      />
+    </Field>
+  );
+}
+
+const fmtRcs = (m2: number) => `${m2 >= 0.1 ? m2.toFixed(m2 >= 10 ? 0 : m2 >= 1 ? 1 : 2) : m2.toPrecision(1)} m²`;
+const fmtCm = (cm: number) => (cm >= 100 ? `${(cm / 100).toFixed(1)} m` : `${Math.round(cm)} cm`);
 
 const pctText = (a: number, b: number) => (b ? `${((a / b) * 100).toFixed(a / b < 0.1 ? 1 : 0)}%` : "—");
 
@@ -68,9 +89,14 @@ export function ReachScreen({
   criteria = ["for", "model", "observed"],
   backLabel = "Back to the sensor view",
   intro,
+  sensorId,
+  onSensor,
 }: {
   reach: ReachProps;
   cfg: SensorConfig;
+  /** Shown as a switch at the top when given (the Fragmentations tab's reach screen). */
+  sensorId?: SensorId;
+  onSensor?: (id: SensorId) => void;
   snap: EngineSnapshot | null;
   nextDarkMs: number | null | undefined;
   criteria?: ReachCriterion[];
@@ -91,6 +117,7 @@ export function ReachScreen({
       <div className="ui-row">
         <Button onClick={reach.onClose}>{backLabel}</Button>
       </div>
+      {sensorId && onSensor && <SensorSwitch value={sensorId} onChange={onSensor} />}
       <Field label="Within reach">
         <Segmented<ReachCriterion>
           value={view.criterion}
@@ -151,7 +178,7 @@ export function ReachScreen({
             : ""}
         {describeReach(cfg, view.criterion)}
       </p>
-      {view.criterion === "model" && scan && scan.darkEpochs === 0 && (
+      {view.criterion === "model" && cfg.kind === "optical" && scan && scan.darkEpochs === 0 && (
         <Note tone="warn">
           <p>
             The Sun stays above the {cfg.maxSunElevationDeg}° limit at the site for the whole window, so nothing is detectable.
@@ -165,7 +192,7 @@ export function ReachScreen({
           </div>
         </Note>
       )}
-      {view.criterion === "model" && scan && scan.darkEpochs > 0 && scan.darkEpochs < scan.epochs && (
+      {view.criterion === "model" && cfg.kind === "optical" && scan && scan.darkEpochs > 0 && scan.darkEpochs < scan.epochs && (
         <p className="ui-muted small">The site is dark enough for {pctText(scan.darkEpochs, scan.epochs)} of the window.</p>
       )}
       {view.criterion === "observed" && !snap?.sensor.observed && (
@@ -181,7 +208,92 @@ export function ReachScreen({
   );
 }
 
+/** The radar's detection model: its sensitivity against range, and what it means per size class. */
+function RadarDetection({ cfg, setRadar }: { cfg: SensorConfig; setRadar: (patch: Partial<SensorConfig["radar"]>) => void }) {
+  const r = cfg.radar;
+  const maxR = cfg.site.maxRangeKm;
+  const classes: { label: string; size: "SMALL" | "" | "MEDIUM" | "LARGE" }[] = [
+    { label: "SMALL", size: "SMALL" },
+    { label: "Not given", size: "" },
+    { label: "MEDIUM", size: "MEDIUM" },
+    { label: "LARGE", size: "LARGE" },
+  ];
+  return (
+    <Section title="Detection model">
+      <p className="ui-muted small">
+        A radar needs neither darkness nor a sunlit object: it observes day and night. It detects an object when its radar
+        cross-section (RCS) is at least what the radar picks up at that range; by the radar equation that grows with
+        range⁴.
+      </p>
+      <Toggle
+        label="Radar sensitivity"
+        hint="RCS from the object's size class against range; off: geometry only"
+        checked={r.useSensitivity}
+        onChange={(useSensitivity) => setRadar({ useSensitivity })}
+      />
+      {r.useSensitivity && (
+        <>
+          <Slider
+            label={`Smallest RCS at ${fmtInt(r.refRangeKm)} km`}
+            value={r.refRcsM2}
+            min={0.0005}
+            max={0.5}
+            log
+            format={(v) => `${fmtRcs(v)} (≈ ${fmtCm(sphereDiameterCm(v))})`}
+            onChange={(refRcsM2) => setRadar({ refRcsM2 })}
+          />
+          <div className="ui-stats">
+            <Stat label="at 500 km" value={fmtRcs(minDetectableRcs(r, 500))} />
+            <Stat label={`at ${fmtInt(r.refRangeKm)} km`} value={fmtRcs(r.refRcsM2)} />
+            <Stat label={`at ${fmtInt(maxR)} km`} value={fmtRcs(minDetectableRcs(r, maxR))} />
+          </div>
+          <KeyValue
+            rows={classes.map((c) => {
+              const rcs = rcsForSize(c.size);
+              const d = Math.min(detectionRangeKm(r, rcs), maxR);
+              return [`${c.label} (${fmtRcs(rcs)})`, d >= maxR ? `the whole window (to ${fmtInt(maxR)} km)` : `up to ${fmtInt(d)} km`];
+            })}
+          />
+          <p className="ui-muted small">
+            Space-Track gives a size class, not an RCS: each class is assigned the middle of its span (SMALL below 0.1 m²,
+            MEDIUM 0.1–1 m², LARGE above). Sizes are those of a sphere with that RCS, as a rough guide.
+          </p>
+        </>
+      )}
+    </Section>
+  );
+}
+
+/** The proposed radar's design, as modelled (see the README for the sources and the cost benchmarks). */
+function RadarDesign({ cfg }: { cfg: SensorConfig }) {
+  const site = cfg.site;
+  return (
+    <Section title="Radar (proposed design)" defaultOpen={false}>
+      <KeyValue
+        rows={[
+          ["Design", "S-band active phased array on a two-axis positioner"],
+          ["Band", cfg.radar.band],
+          ["Modes", "surveillance (electronic scan) and tracking of cued objects"],
+          ["Coverage", `azimuth 0–360°, elevation ${cfg.minElevationDeg}–${cfg.maxElevationDeg}°, range ${fmtInt(site.minRangeKm)}–${fmtInt(site.maxRangeKm)} km`],
+          ["Sensitivity", `${fmtRcs(cfg.radar.refRcsM2)} (≈ ${fmtCm(sphereDiameterCm(cfg.radar.refRcsM2))}) at ${fmtInt(cfg.radar.refRangeKm)} km`],
+          ["Noise (OD)", `range ${Math.round(cfg.od.rangeSigmaKm * 1000)} m, angles ${(cfg.od.angularSigmaArcsec / 3600).toFixed(4)}°`],
+          ["Budget class", "≈ €10 million"],
+          ["Site", `Camp Elsenborn (Army training area), ${fmtInt(site.elevationM)} m`],
+        ]}
+      />
+      <p className="ui-muted small">
+        Range window, elevation limits and noise follow the AS27 entry of the land-based NLD SMART-L MM radar. The
+        sensitivity is set for a radar of this budget: Greece&apos;s €9.9 million LEO tracking radar is specified for 2.5 cm
+        at 1,000 km (tracking only); commercial S-band surveillance radars claim objects under 10 cm in LEO. Station
+        number {site.stationNumber} is a placeholder.
+      </p>
+    </Section>
+  );
+}
+
 export function SensorPanel({
+  sensorId,
+  onSensor,
   cfg,
   onCfg,
   view,
@@ -199,6 +311,8 @@ export function SensorPanel({
   onOrbitMode,
   reach,
 }: {
+  sensorId: SensorId;
+  onSensor: (id: SensorId) => void;
   cfg: SensorConfig;
   onCfg: (c: SensorConfig) => void;
   view: SensorDisplaySettings;
@@ -219,7 +333,8 @@ export function SensorPanel({
   const tel = React.useMemo(() => buildTelescopeModel(cfg.telescope), [cfg.telescope]);
   const site = cfg.site;
   const s = snap?.sensor;
-  const darkRequired = cfg.maxSunElevationDeg < 90;
+  const radar = cfg.kind === "radar";
+  const darkRequired = !radar && cfg.maxSunElevationDeg < 90;
   const lastLimit = React.useRef(cfg.maxSunElevationDeg < 90 ? cfg.maxSunElevationDeg : -12);
   if (darkRequired) lastLimit.current = cfg.maxSunElevationDeg;
   const sunEl = s?.siteSunElevationDeg ?? NaN;
@@ -236,9 +351,12 @@ export function SensorPanel({
             : "Night";
   const set = (patch: Partial<SensorConfig>) => onCfg({ ...cfg, ...patch });
   const setTel = (patch: Partial<SensorConfig["telescope"]>) => onCfg({ ...cfg, telescope: { ...cfg.telescope, ...patch } });
+  const setRadar = (patch: Partial<SensorConfig["radar"]>) => onCfg({ ...cfg, radar: { ...cfg.radar, ...patch } });
   const pct = snap && snap.objects ? ((s?.observed ?? 0) / snap.objects) * 100 : 0;
 
   const card = (
+    <>
+    <SensorSwitch value={sensorId} onChange={onSensor} />
     <div className="sensor-card">
       <div className="sensor-card__title">
         <span className="sensor-card__badge">{site.stationNumber}</span>
@@ -247,7 +365,7 @@ export function SensorPanel({
             {site.abbreviation} · {site.name}
           </strong>
           <small>
-            {site.operator} · {site.phenomenology} · PlaneWave Delta Rho 500
+            {site.operator} · {site.phenomenology} · {radar ? cfg.radar.name : "PlaneWave Delta Rho 500"}
           </small>
         </div>
         <button type="button" className="ui-link" onClick={onViewSensor}>
@@ -266,12 +384,20 @@ export function SensorPanel({
           {fmtInt(site.minRangeKm)}–{fmtInt(site.maxRangeKm)} km
         </b>
       </div>
-      <div className={`sensor-card__sun ${s?.siteDark ? "is-dark" : "is-bright"}`}>
-        <span className="ui-dot" />
-        Sun at site {fmtDeg(sunEl)} · {condition}
-        {s?.siteDark ? " · observing" : darkRequired ? " · too bright" : ""}
-      </div>
+      {radar ? (
+        <div className="sensor-card__sun is-dark">
+          <span className="ui-dot" />
+          Observes day and night · Sun at site {fmtDeg(sunEl)}
+        </div>
+      ) : (
+        <div className={`sensor-card__sun ${s?.siteDark ? "is-dark" : "is-bright"}`}>
+          <span className="ui-dot" />
+          Sun at site {fmtDeg(sunEl)} · {condition}
+          {s?.siteDark ? " · observing" : darkRequired ? " · too bright" : ""}
+        </div>
+      )}
     </div>
+    </>
   );
 
   // The reach screen replaces the sensor view's sections (its clock is stopped).
@@ -290,8 +416,8 @@ export function SensorPanel({
       {!s?.siteDark && darkRequired && (
         <Note tone="warn">
           <p>
-            The Sun is above the {cfg.maxSunElevationDeg}° limit at Utsteinen, so no optical observations are possible.
-            Around the austral summer (roughly mid-November to early March) the Sun never gets that low.
+            The Sun is above the {cfg.maxSunElevationDeg}° limit at {site.name}, so no optical observations are possible.
+            {site.latDeg < -60 ? " Around the austral summer (roughly mid-November to early March) the Sun never gets that low." : ""}
           </p>
           <p>
             {nextDarkMs === undefined
@@ -404,15 +530,23 @@ export function SensorPanel({
       </Section>
 
       <Section title="Field of regard">
-        <Segmented<PointingMode>
-          value={cfg.mode}
-          onChange={(mode) => set({ mode })}
-          options={[
-            { value: "for", label: "Zenith-centred FOR", title: "Anything above the elevation mask" },
-            { value: "staring", label: "Staring at zenith", title: "Only the telescope field of view at zenith" },
-          ]}
-        />
-        {cfg.mode === "for" ? (
+        {!radar && (
+          <Segmented<PointingMode>
+            value={cfg.mode}
+            onChange={(mode) => set({ mode })}
+            options={[
+              { value: "for", label: "Zenith-centred FOR", title: "Anything above the elevation mask" },
+              { value: "staring", label: "Staring at zenith", title: "Only the telescope field of view at zenith" },
+            ]}
+          />
+        )}
+        {radar && (
+          <p className="ui-muted small">
+            All azimuths, between the elevation limits and within the {fmtInt(site.minRangeKm)}–{fmtInt(site.maxRangeKm)} km range window
+            (the AS27 modelling of the land-based NLD radar).
+          </p>
+        )}
+        {radar || cfg.mode === "for" ? (
           <Slider
             label="Minimum elevation"
             value={cfg.minElevationDeg}
@@ -420,7 +554,7 @@ export function SensorPanel({
             max={80}
             step={1}
             format={(v) => `${v}° (cone ±${90 - v}°)`}
-            onChange={(minElevationDeg) => set({ minElevationDeg })}
+            onChange={(minElevationDeg) => set({ minElevationDeg: Math.min(minElevationDeg, cfg.maxElevationDeg - 5) })}
           />
         ) : (
           <p className="ui-muted small">
@@ -428,10 +562,21 @@ export function SensorPanel({
             {tel.fovEquivalentRadiusDeg.toFixed(2)}° around the zenith).
           </p>
         )}
+        {radar && (
+          <Slider
+            label="Maximum elevation"
+            value={cfg.maxElevationDeg}
+            min={60}
+            max={90}
+            step={1}
+            format={(v) => (v >= 90 ? "90° (none)" : `${v}° (keyhole ±${90 - v}° at the zenith)`)}
+            onChange={(maxElevationDeg) => set({ maxElevationDeg: Math.max(maxElevationDeg, cfg.minElevationDeg + 5) })}
+          />
+        )}
         <Toggle label="Show FOR volume" checked={view.showFor} onChange={(showFor) => onView({ showFor })} />
         <Slider
           label="Drawn out to"
-          value={view.forRangeKm}
+          value={Math.min(view.forRangeKm, site.maxRangeKm)}
           min={500}
           max={site.maxRangeKm}
           log
@@ -441,22 +586,25 @@ export function SensorPanel({
         />
         <Toggle
           label="FOR edge at reference altitudes"
-          hint="550 km, 1,200 km, GNSS, GEO and the GEO belt"
+          hint={radar ? "550 km and 1,200 km (where the range limit cuts them), and the GEO belt" : "550 km, 1,200 km, GNSS, GEO and the GEO belt"}
           checked={view.showRings}
           onChange={(showRings) => onView({ showRings })}
           disabled={!view.showFor}
         />
-        {cfg.mode === "for" && cfg.minElevationDeg >= 10 && (
+        {!radar && site.latDeg < -60 && cfg.mode === "for" && cfg.minElevationDeg >= 10 && (
           <p className="ui-muted small">
             From 72° S the GEO belt never rises above about 9.5°, so geostationary objects stay outside this FOR.
           </p>
         )}
       </Section>
 
+      {radar ? (
+        <RadarDetection cfg={cfg} setRadar={setRadar} />
+      ) : (
       <Section title="Detection model">
         <Toggle
           label="Site must be dark"
-          hint="Sun below the limit at Utsteinen"
+          hint={`Sun below the limit at ${site.name}`}
           checked={darkRequired}
           onChange={(v) => set({ maxSunElevationDeg: v ? lastLimit.current : 90 })}
         />
@@ -484,7 +632,11 @@ export function SensorPanel({
           onChange={(usePhotometry) => set({ usePhotometry })}
         />
       </Section>
+      )}
 
+      {radar ? (
+        <RadarDesign cfg={cfg} />
+      ) : (
       <Section title="Telescope" defaultOpen={false}>
         <KeyValue
           rows={[
@@ -542,6 +694,7 @@ export function SensorPanel({
           raises the background it competes with.
         </p>
       </Section>
+      )}
 
       <Section title="Orbit determination (indicative)">
         <Toggle
@@ -553,15 +706,38 @@ export function SensorPanel({
         {odEnabled && (
           <>
             <SigmaRamp />
-            <Slider
-              label="Astrometric accuracy"
-              value={cfg.od.angularSigmaArcsec}
-              min={0.2}
-              max={5}
-              step={0.1}
-              format={(v) => `${v.toFixed(1)}″`}
-              onChange={(angularSigmaArcsec) => set({ od: { ...cfg.od, angularSigmaArcsec } })}
-            />
+            {radar ? (
+              <>
+                <Slider
+                  label="Angle accuracy (az, el)"
+                  value={cfg.od.angularSigmaArcsec / 3600}
+                  min={0.001}
+                  max={0.05}
+                  log
+                  format={(v) => `${v.toFixed(v < 0.01 ? 4 : 3)}°`}
+                  onChange={(deg) => set({ od: { ...cfg.od, angularSigmaArcsec: deg * 3600 } })}
+                />
+                <Slider
+                  label="Range accuracy"
+                  value={cfg.od.rangeSigmaKm * 1000}
+                  min={5}
+                  max={200}
+                  log
+                  format={(v) => `${Math.round(v)} m`}
+                  onChange={(m) => set({ od: { ...cfg.od, rangeSigmaKm: m / 1000 } })}
+                />
+              </>
+            ) : (
+              <Slider
+                label="Astrometric accuracy"
+                value={cfg.od.angularSigmaArcsec}
+                min={0.2}
+                max={5}
+                step={0.1}
+                format={(v) => `${v.toFixed(1)}″`}
+                onChange={(angularSigmaArcsec) => set({ od: { ...cfg.od, angularSigmaArcsec } })}
+              />
+            )}
             <Field label="Uncertainty ellipsoids">
               <Segmented<EllipsoidMode>
                 value={view.ellipsoidMode}
@@ -594,7 +770,9 @@ export function SensorPanel({
               />
             </Field>
             <p className="ui-muted small">
-              Each detection is an angles-only measurement (σ = range × accuracy) fused in a covariance-only Kalman filter.
+              {radar
+                ? "Each detection measures range (σ as set) and two angles (σ = range × accuracy), fused in a covariance-only Kalman filter; the AS27 values for the NLD radar are 25 m and 0.003°. "
+                : "Each detection is an angles-only measurement (σ = range × accuracy) fused in a covariance-only Kalman filter. "}
               The filter works in the object&apos;s radial / along-track / cross-track frame, propagates with
               Clohessy–Wiltshire dynamics and adds about 1 km/day of process noise. The prior is 10 km and 10 m/s per axis.
               The colour shows the uncertainty propagated to the current time, so it fades again between passes.

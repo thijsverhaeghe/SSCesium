@@ -27,12 +27,12 @@ import {
   fmtShiftMin,
   periodRampCss,
 } from "@/lib/scenarios/fragmentationOverlay";
-import type { SensorConfig } from "@/lib/sensor";
+import type { SensorConfig, SensorId } from "@/lib/sensor";
 import type { FragPlotKind } from "../FragCloudPlot";
 import { Button, Field, KeyValue, Note, Section, Segmented, Slider, Stat, Toggle } from "../ui/controls";
 import { EusstDataStatus, EusstState } from "./ReentryPanel";
 import { OrbitControl } from "./OrbitControl";
-import { ReachProps, ReachScreen } from "./SensorPanel";
+import { ReachProps, ReachScreen, SensorSwitch } from "./SensorPanel";
 
 const ST_USER_KEY = "ssc-spacetrack-username";
 const EU_USER_KEY = "ssc-eusst-username";
@@ -90,6 +90,9 @@ export interface FragmentationPanelProps {
   reach: ReachProps;
   snap: EngineSnapshot | null;
   sensorCfg: SensorConfig;
+  /** The sensor of the reach screen (the Sensor tab's selection, shared). */
+  sensorId: SensorId;
+  onSensor: (id: SensorId) => void;
   nextDarkMs: number | null | undefined;
 }
 
@@ -381,7 +384,9 @@ export function FragmentationPanel(p: FragmentationPanelProps) {
         nextDarkMs={p.nextDarkMs}
         criteria={["for", "model"]}
         backLabel="Back to the event"
-        intro={`The orbits of ${fragEventName(ev)}'s parent and fragments that the Utsteinen sensor could see or detect`}
+        sensorId={p.sensorId}
+        onSensor={p.onSensor}
+        intro={`The orbits of ${fragEventName(ev)}'s parent and fragments that the ${p.sensorCfg.site.name} ${p.sensorCfg.kind === "radar" ? "radar" : "sensor"} could see or detect`}
       />
     );
   }
@@ -700,10 +705,12 @@ export function FragmentationPanel(p: FragmentationPanelProps) {
             </Field>
           </Section>
 
-          <Section title="Sensor reach (Utsteinen)">
+          <Section title="Sensor reach">
+            <SensorSwitch value={p.sensorId} onChange={p.onSensor} />
             <p className="ui-muted small">
-              Which of this event&apos;s objects the Utsteinen sensor could see or detect in the 24 hours or 7 days from the clock, with their orbits: the
-              same screen as the Sensor tab&apos;s, for these objects only. The sensor settings are the Sensor tab&apos;s.
+              Which of this event&apos;s objects the {p.sensorCfg.site.name} {p.sensorCfg.kind === "radar" ? "radar" : "sensor"} could see or detect in
+              the 24 hours or 7 days from the clock, with their orbits: the same screen as the Sensor tab&apos;s, for these objects only. The sensor
+              and its settings are the Sensor tab&apos;s{p.sensorCfg.kind === "radar" ? "; most fragments are in LEO, within the radar\u2019s 2,000 km" : ""}.
             </p>
             <div className="ui-row">
               <Button variant="primary" onClick={p.reach.onOpen} disabled={!p.set || !(p.snap?.reach.supported ?? true)}>

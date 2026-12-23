@@ -5,8 +5,9 @@
 //    propagated with the Clohessy-Wiltshire (circular-orbit) state transition
 //    matrix using the TLE mean motion. Eccentric orbits are treated as circular.
 //  * Only the covariance is tracked (the estimate itself is the TLE).
-//  * Each detection is an angles-only measurement: it constrains the two
-//    directions perpendicular to the line of sight with sigma = range * sigma_angle.
+//  * Each detection is an angles measurement: it constrains the two directions
+//    perpendicular to the line of sight with sigma = range * sigma_angle. A radar
+//    adds its range: the line-of-sight direction with sigma_range.
 //  * Unmodelled dynamics (drag, SRP, TLE model error) enter as white-noise
 //    acceleration with spectral density q on each axis.
 //
@@ -16,6 +17,8 @@
 
 export interface OdConfig {
   angularSigmaArcsec: number;
+  /** Range noise (km) of a radar; 0 for angles only (a telescope). */
+  rangeSigmaKm: number;
   priorPosKm: number;
   priorVelKmS: number;
   processNoise: number; // km^2 s^-3
@@ -23,6 +26,7 @@ export interface OdConfig {
 
 export const DEFAULT_OD: OdConfig = {
   angularSigmaArcsec: 1.5,
+  rangeSigmaKm: 0,
   priorPosKm: 10,
   priorVelKmS: 0.01,
   processNoise: 5e-15, // ~1 km along-track growth per day
@@ -166,6 +170,31 @@ export function angleUpdate(P: Float64Array, off: number, ux: number, uy: number
     }
   }
   // Guard against round-off making a variance non-positive.
+  for (let i = 0; i < 6; i++) if (P[off + i * 7] < 1e-14) P[off + i * 7] = 1e-14;
+}
+
+const PH = new Float64Array(6);
+
+/**
+ * Range update: one scalar measurement along the line of sight `ux, uy, uz` (unit
+ * vector in the object's RTN frame) with noise sigmaKm. With angleUpdate before it, a
+ * radar detection constrains the position in all three directions.
+ */
+export function rangeUpdate(P: Float64Array, off: number, ux: number, uy: number, uz: number, sigmaKm: number) {
+  for (let i = 0; i < 6; i++) {
+    const r = off + i * 6;
+    PH[i] = P[r] * ux + P[r + 1] * uy + P[r + 2] * uz;
+  }
+  const s = ux * PH[0] + uy * PH[1] + uz * PH[2] + sigmaKm * sigmaKm;
+  if (!(s > 0)) return;
+  for (let i = 0; i < 6; i++) {
+    const k = PH[i] / s;
+    for (let j = i; j < 6; j++) {
+      const v = P[off + i * 6 + j] - k * PH[j];
+      P[off + i * 6 + j] = v;
+      P[off + j * 6 + i] = v;
+    }
+  }
   for (let i = 0; i < 6; i++) if (P[off + i * 7] < 1e-14) P[off + i * 7] = 1e-14;
 }
 

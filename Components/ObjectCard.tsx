@@ -5,6 +5,12 @@ import { rgbaToCss, sigmaColor } from "@/lib/colors";
 import { fmtDeg, fmtDuration, fmtInt, fmtKm, fmtSigma, fmtUtc } from "@/lib/format";
 import { Button, KeyValue } from "./ui/controls";
 
+const fmtRcs = (m2: number) => `${m2 >= 0.1 ? m2.toFixed(m2 >= 10 ? 0 : 1) : m2.toPrecision(1)} m²`;
+const marginDb = (rcs: number, min: number) => {
+  const db = 10 * Math.log10(rcs / min);
+  return `${db >= 0 ? "+" : "−"}${Math.abs(db).toFixed(1)} dB`;
+};
+
 export function ObjectCard({
   object,
   details,
@@ -14,6 +20,8 @@ export function ObjectCard({
   onFlyTo,
   onClose,
   showSensor = true,
+  sensorName = "Utsteinen",
+  sensorRangeKm,
 }: {
   object: SpaceObject;
   details: SelectedDetails | null;
@@ -22,8 +30,11 @@ export function ObjectCard({
   onFollow: (v: boolean) => void;
   onFlyTo: () => void;
   onClose: () => void;
-  /** The "Seen from Utsteinen" block (sensor scenario). */
+  /** The "Seen from <sensor>" block (sensor scenario). */
   showSensor?: boolean;
+  sensorName?: string;
+  /** The sensor's range window (km): a radar's detection margin is given only inside it. */
+  sensorRangeKm?: [number, number];
 }) {
   const o = object;
   const d = details;
@@ -76,12 +87,26 @@ export function ObjectCard({
           />
           {showSensor && (
             <>
-          <h3>Seen from Utsteinen</h3>
+          <h3>Seen from {sensorName}</h3>
           <KeyValue
             rows={[
               ["Elevation · range", `${fmtDeg(d.elevationDeg)} · ${fmtKm(d.rangeKm)}`],
-              ["Phase angle", fmtDeg(d.phaseDeg)],
-              ["Predicted magnitude", d.elevationDeg > 0 && d.sunlit ? d.magnitude.toFixed(1) : "—"],
+              ...(Number.isFinite(d.rcsM2)
+                ? ([
+                    ["Radar cross-section", `${fmtRcs(d.rcsM2)} (assumed from the size class)`],
+                    [
+                      "Radar detection",
+                      d.elevationDeg <= 0
+                        ? "below the horizon"
+                        : sensorRangeKm && (d.rangeKm < sensorRangeKm[0] || d.rangeKm > sensorRangeKm[1])
+                          ? `outside the ${fmtInt(sensorRangeKm[0])}–${fmtInt(sensorRangeKm[1])} km window`
+                          : `needs ≥ ${fmtRcs(d.minRcsM2)} here · margin ${marginDb(d.rcsM2, d.minRcsM2)}`,
+                    ],
+                  ] as [string, React.ReactNode][])
+                : ([
+                    ["Phase angle", fmtDeg(d.phaseDeg)],
+                    ["Predicted magnitude", d.elevationDeg > 0 && d.sunlit ? d.magnitude.toFixed(1) : "—"],
+                  ] as [string, React.ReactNode][])),
               [
                 "Sensor status",
                 d.detectedNow ? (

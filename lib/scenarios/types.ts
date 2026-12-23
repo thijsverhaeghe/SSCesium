@@ -6,7 +6,7 @@ export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conju
 
 export const SCENARIOS: { id: ScenarioId; label: string; short: string; description: string }[] = [
   { id: "catalogue", label: "Catalogue", short: "Catalogue", description: "All objects, with filters" },
-  { id: "sensor", label: "Utsteinen sensor", short: "Sensor", description: "Optical sensor at Utsteinen, Antarctica" },
+  { id: "sensor", label: "Sensors", short: "Sensor", description: "Optical sensor at Utsteinen, Antarctica, or a proposed radar at Elsenborn, Belgium" },
   { id: "country", label: "Country overflights", short: "Country", description: "Objects flying over a country" },
   { id: "reentry", label: "Re-entries (EU SST)", short: "Re-entries", description: "EU SST re-entry predictions" },
   { id: "conjunction", label: "Conjunctions and RPO", short: "Conjunctions", description: "Close approaches and relative motion between objects" },

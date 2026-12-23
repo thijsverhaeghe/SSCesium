@@ -82,7 +82,7 @@ import {
   rolesFor,
   snapshotLabel,
 } from "@/lib/fragmentation";
-import { DEFAULT_SENSOR, SensorConfig } from "@/lib/sensor";
+import { DEFAULT_SENSOR, SENSORS, SensorConfig, SensorId } from "@/lib/sensor";
 import { DEFAULT_REACH_VIEW, ReachScan, ReachView, reachConfig, startReachScan } from "@/lib/sensorReach";
 import { Legend, legendEntries } from "./Legend";
 import { MapTools } from "./MapTools";
@@ -234,7 +234,13 @@ export default function App() {
     baseMap: "ion", // Satellite; the engine falls back to Natural Earth without an ion token
     mapBrightness: 1,
   });
-  const [sensorCfg, setSensorCfg] = React.useState<SensorConfig>(DEFAULT_SENSOR);
+  // The sensors of the Sensor tab, each with its own settings; Utsteinen (optical) is the default.
+  const [sensorId, setSensorId] = React.useState<SensorId>("utsteinen");
+  const [sensorCfgs, setSensorCfgs] = React.useState<Record<SensorId, SensorConfig>>(
+    () => Object.fromEntries(SENSORS.map((x) => [x.id, x.config])) as Record<SensorId, SensorConfig>
+  );
+  const sensorCfg = sensorCfgs[sensorId];
+  const setSensorCfg = React.useCallback((c: SensorConfig) => setSensorCfgs((prev) => ({ ...prev, [sensorId]: c })), [sensorId]);
   const [sensorView, setSensorView] = React.useState<SensorDisplaySettings>(() => ({
     showFor: true,
     forRangeKm: 6000,
@@ -411,7 +417,7 @@ export default function App() {
       const cat = subsetCatalog(raw, (o) => kept[o.index] === 1);
       const stale = Math.abs(Date.now() - cat.medianEpochMs) > STALE_MS;
       const startMs = stale ? cat.medianEpochMs : Date.now();
-      engine.setData(cat, propagator, DEFAULT_SENSOR, startMs);
+      engine.setData(cat, propagator, DEFAULT_SENSOR, startMs); // the selected sensor follows (effect below)
       if (stale) {
         setBanner(
           `The catalogue's element sets are from ${fmtDate(cat.medianEpochMs)} (${fmtDuration(
@@ -520,6 +526,17 @@ export default function App() {
   React.useEffect(() => engine?.setDisplay({ ...display, topCountries, orbitMode }), [engine, display, topCountries, orbitMode]);
   React.useEffect(() => engine?.setSensorDisplay(sensorView), [engine, sensorView]);
   React.useEffect(() => engine?.setSensorConfig(sensorCfg), [engine, sensorCfg, catalog]);
+  /** Another sensor: its own site, so the coverage simulation starts over. */
+  const selectSensor = React.useCallback(
+    (id: SensorId) => {
+      if (id === sensorId) return;
+      engine?.resetSensor();
+      setSensorId(id);
+    },
+    [engine, sensorId]
+  );
+  const sensorKindLabel = sensorCfg.kind === "radar" ? "Radar" : "Optical sensor";
+  const sensorPlace = `${sensorCfg.site.name}, ${sensorCfg.site.place}`;
   React.useEffect(() => engine?.setOdEnabled(odEnabled), [engine, odEnabled, catalog]);
   React.useEffect(() => {
     engine?.select(selected);
@@ -661,7 +678,7 @@ export default function App() {
     const id = window.setTimeout(() => setNextDark(engine.findNextDarkTime(snap.simMs)), 30);
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, catalog, simDay, darkStale, sensorCfg.maxSunElevationDeg]);
+  }, [engine, catalog, simDay, darkStale, sensorCfg.maxSunElevationDeg, sensorCfg.site, sensorCfg.kind]);
 
   // ---- Scenario --------------------------------------------------------------
   const changeScenario = (id: ScenarioId) => {
@@ -692,6 +709,14 @@ export default function App() {
     engine.setScenario(scenario);
     if (scenario === "sensor") engine.flyToSensor();
   }, [engine, catalog, scenario]);
+
+  // Another sensor in the Sensors tab: frame its site (the config effect above has already moved it).
+  const framedSensor = React.useRef(sensorId);
+  React.useEffect(() => {
+    if (framedSensor.current === sensorId) return;
+    framedSensor.current = sensorId;
+    if (engine && catalog && scenario === "sensor") engine.flyToSensor();
+  }, [engine, catalog, scenario, sensorId]);
 
   // Switch the view and frame the scenario again (a globe view makes no sense on the map and vice versa).
   React.useEffect(() => {
@@ -1559,6 +1584,20 @@ export default function App() {
       }
       return rows;
     }
+    if (scenario === "sensor" && engine?.sensor && range && sensorCfg.kind === "radar") {
+      // A radar observes day and night: only when the simulation runs.
+      return snap?.sensor.startedMs
+        ? [
+            {
+              id: "obs",
+              label: "Observing",
+              sublabel: "day and night",
+              color: "#3ddc84",
+              items: [{ key: "obs", start: snap.sensor.startedMs, end: Math.max(snap.simMs, snap.sensor.startedMs + 1000), color: "#3ddc84", title: "Sensor simulation running since" }],
+            },
+          ]
+        : [];
+    }
     if (scenario === "sensor" && engine?.sensor && range) {
       const ground = engine.sensor.ground;
       const limit = sensorCfg.maxSunElevationDeg * DEG;
@@ -1590,7 +1629,7 @@ export default function App() {
     }
     return [];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf, fragEvent, eventActive, fragSet]);
+  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, sensorCfg.kind, sensorCfg.site, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf, fragEvent, eventActive, fragSet]);
 
   const tracksTitle =
     scenario === "reentry"
@@ -1600,7 +1639,7 @@ export default function App() {
           ? `Passes over ${countryUnit?.name ?? ""}`
           : `Passes over ${countryUnit?.name ?? ""} while playing`
         : scenario === "sensor"
-          ? "Utsteinen"
+          ? sensorCfg.site.name
           : scenario === "conjunction"
             ? "Close approaches to the primary · EU SST conjunctions"
             : scenario === "geo"
@@ -1679,14 +1718,14 @@ export default function App() {
       const crit = reachView.criterion;
       const days = reachView.hours >= 48 ? `${Math.round(reachView.hours / 24)} days` : `${reachView.hours} h`;
       const counts = reachStats ? `${fmtInt(reachStats.inReach)} of ${fmtInt(reachStats.total)} objects` : "Objects";
-      title = scenario === "fragmentation" && fragEvent ? `Sensor reach · Utsteinen · ${fragEventName(fragEvent)}` : "Sensor reach · Utsteinen, Antarctica";
+      title = scenario === "fragmentation" && fragEvent ? `Sensor reach · ${sensorCfg.site.name} · ${fragEventName(fragEvent)}` : `Sensor reach · ${sensorPlace}`;
       subtitle =
         crit === "observed"
           ? `${counts} detected by the simulation up to ${fmtUtc(reachStartMs, false)} · orbital data: Space-Track.org`
           : `${counts} ${crit === "for" ? "in the field of regard" : "detectable"} in ${days} from ${fmtUtc(reachStartMs, false)} · orbital data: Space-Track.org`;
       legend = reachLegend;
     } else if (scenario === "sensor") {
-      title = "Optical sensor · Utsteinen, Antarctica";
+      title = `${sensorKindLabel} · ${sensorPlace}${sensorCfg.kind === "radar" ? " (proposed)" : ""}`;
       subtitle = `${fmtInt(observedCount)} objects observed`;
       legend = [
         { color: "#5d6878", label: "Not yet observed" },
@@ -1899,7 +1938,15 @@ export default function App() {
   }
   if (scenario === "country" || scenario === "reentry") dataSources.push({ key: "borders", label: "Borders", value: "Natural Earth 1:10m (simplified)", short: "Natural Earth" });
   if (scenario === "sensor" || reachScreen) {
-    dataSources.push({ key: "sensor", label: "Sensor", value: "Simulated optical sensor at Utsteinen (a model, not real observations)", short: "Sensor model" });
+    dataSources.push({
+      key: "sensor",
+      label: "Sensor",
+      value:
+        sensorCfg.kind === "radar"
+          ? `Simulated radar at ${sensorCfg.site.name}, a proposed design (a model, not real observations)`
+          : `Simulated optical sensor at ${sensorCfg.site.name} (a model, not real observations)`,
+      short: "Sensor model",
+    });
   }
 
   frameScenario.current = () => {
@@ -1924,7 +1971,7 @@ export default function App() {
             ? { icon: "target" as const, title: "Show the plot's longitudes of the GEO belt", onClick: () => geoOv?.flyToLonRange(geoLon, flat) }
             : scenario === "fragmentation"
               ? { icon: "target" as const, title: "View the breakup point", onClick: () => fragOv?.flyToBreakup(flat), disabled: !fragAtEvent || !fragOv?.breakup }
-              : { icon: "telescope" as const, title: "Sensor view (Utsteinen)", onClick: () => engine?.flyToSensor() };
+              : { icon: "telescope" as const, title: `Sensor view (${sensorCfg.site.name})`, onClick: () => engine?.flyToSensor() };
 
   return (
     <div className={`app${movieOpen ? " app--framing" : ""}${plotShown ? " app--plot" : ""}`}>
@@ -2033,6 +2080,8 @@ export default function App() {
                 <div className={`sidebar__body sidebar__body--${tab === "scenario" ? scenario : tab}`}>
                   {tab === "scenario" && scenario === "sensor" && (
                     <SensorPanel
+                      sensorId={sensorId}
+                      onSensor={selectSensor}
                       cfg={sensorCfg}
                       onCfg={setSensorCfg}
                       view={sensorView}
@@ -2233,6 +2282,8 @@ export default function App() {
                       }}
                       snap={snap}
                       sensorCfg={sensorCfg}
+                      sensorId={sensorId}
+                      onSensor={selectSensor}
                       nextDarkMs={nextDark}
                     />
                   )}
@@ -2323,6 +2374,8 @@ export default function App() {
               onFlyTo={() => engine?.flyToSelected()}
               onClose={() => setSelected(null)}
               showSensor={scenario === "sensor" || scenario === "catalogue"}
+              sensorName={sensorCfg.site.name}
+              sensorRangeKm={[sensorCfg.site.minRangeKm, sensorCfg.site.maxRangeKm]}
             />
           )}
 
