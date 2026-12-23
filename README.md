@@ -119,6 +119,17 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
   reach* opens the Sensor tab's reach screen for the event's objects (could see or could
   detect, 24 h or 7 days from the clock, counted per role). The EU SST reports (short,
   medium and long term) open as PDFs. See *EU SST fragmentation data*.
+- **SATRAN.** Satellite reconnaissance advance notice: when imaging, radar, SIGINT and
+  early-warning satellites can observe your sites, and the gaps between them. Add sites (a
+  point and an optional radius, typed in or picked on the map), choose the satellites by
+  type, operator and owner, and compute 24 h, 3 days or 7 days from the clock. The panel
+  lists the coming windows (who, from when to when, highest elevation, the direction it
+  comes from), says what is in view now and when the site is next free, and lists the gaps
+  longer than a minimum you choose; *Export CSV* saves the windows. On the globe the
+  satellites that can observe a site at the clock are larger and drawn in full colour, with
+  their orbits; the others are dimmed or hidden. The time bar has one row per site with its
+  windows by type. An indicative planning aid from open sources, not an official SATRAN
+  product. See *SATRAN*.
 
 The plots sit in a dock at the bottom right that can be resized from its top-left corner
 (the size is remembered) or closed; they are not part of recorded movies.
@@ -356,6 +367,44 @@ The Fragmentations scenario uses EU SST's Fragmentation Analysis service (FG).
 - **Fallback.** This is the only scenario where outdated orbits are shown when the right ones
   are missing; the panel and the data-source indicator say so.
 
+## SATRAN
+
+The SATRAN scenario answers "when can someone's imaging, radar or signals satellites see
+this place, and when is it free?". It is an indicative aid built from open sources and a
+generic sensor model, not an official SATRAN product, and it says so on screen and in the
+CSV.
+
+- **Which satellites.** The purpose of each payload comes from GCAT's payload catalogue
+  (`psatcat`, J. McDowell, [planet4589.org/space/gcat](https://planet4589.org/space/gcat),
+  CC-BY-4.0): the payloads still operating whose category is optical imaging (`IMG`), radar
+  imaging (`IMG-R`), signals intelligence (`SIG`) or early warning (`EW`), with their class
+  (military, commercial, civil, amateur) and program. The orbits are this site's Space-Track
+  element sets; payloads without one are left out. *Update* in the tab downloads GCAT again
+  (one request, about 5 MB, reduced to a list of about 1,300 payloads) and stores it for
+  everyone: Vercel Blob (`gcat/private/…`) or `data/gcat/` locally (git-ignored). At most one
+  download every 6 hours. GCAT's own uncertain entries (`?`) are left out unless you include
+  them.
+- **When a satellite can observe a site.** Spherical Earth, with the site's radius added to
+  the footprint, and a margin before and after each window (default ±60 s):
+  - optical: up to 45° off nadir, and only while the Sun is at least 10° above the site's
+    horizon;
+  - radar (SAR): incidence 15° to 50° at the site, so a ring around the ground track and not
+    the point beneath it; day and night;
+  - SIGINT: the satellite at least 5° above the site's horizon;
+  - early warning: above the horizon.
+  The assumptions can be changed in the tab. The scan propagates every chosen satellite with
+  the f64 SGP4 in Web Workers, in steps of 10 s (15 s for 7 days), and finds the window edges
+  between steps. Seven days for three sites take about 1 s for the military optical and radar
+  satellites (about 120), 2 s with SIGINT and early warning (about 270) and 6 s with the
+  commercial ones too (about 900), on a recent laptop.
+- **Sites stay in your browser.** They are kept in this browser's storage (`localStorage`)
+  and are never sent to the server; the scan runs in the browser. *Export* saves them to a
+  JSON file and *Import…* reads one back, to keep them or share them. At most 20 sites.
+- **What it does not know.** Real sensor modes and agility, tasking, which satellites are
+  in use, cloud cover (no weather layer: it would send the sites to an outside service), and
+  satellites with no public element sets. SIGINT and early
+  warning satellites see most sites most of the time; they are off by default.
+
 ## Password protection
 
 Set `SITE_PASSWORD` and the whole site sits behind one shared password. Visitors
@@ -476,7 +525,7 @@ settings on Vercel.
 | `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` | Vercel Blob, where everything downloaded on the live site is stored (catalogue, EU SST data, reports, fragmentation histories). Vercel sets one of them when a Blob store is connected to the project: older connections set the token, newer ones only the store id (the functions then sign in with the deployment's OIDC token). Without either, nothing downloaded on Vercel is kept (see *Deploying on Vercel*) |
 | `SITE_PASSWORD` | Turns on the site-wide password (see *Password protection*) |
 | `SITE_SESSION_SECRET` | Optional extra secret mixed into the session signature. Use a long random string |
-| `APP_UPDATE_TOKEN` | If set, every download (`/api/update-tle`, `/api/eusst-update`, `/api/frag-history`, `/api/frag-report`) requires this value in the *Update token* field (`x-update-token` header). The field is shown only when it is set |
+| `APP_UPDATE_TOKEN` | If set, every download (`/api/update-tle`, `/api/eusst-update`, `/api/frag-history`, `/api/frag-report`, `/api/gcat-update`) requires this value in the *Update token* field (`x-update-token` header). The field is shown only when it is set |
 | `EUSST_CLIENT_ID` | EU SST API client id. Required for EU SST updates |
 | `EUSST_CLIENT_SECRET` | EU SST API client secret, if the client has one |
 | `EUSST_USERNAME`, `EUSST_PASSWORD` | Optional EU SST account on the server, used only by the scheduled refresh (with `CRON_SECRET`). Use a dedicated service account, not a personal one. Locally they can be left out |
@@ -497,6 +546,10 @@ pages/api/frag-*.ts       fragmentations: stored index and histories (frag-data)
                           (frag-history), EU SST FG report PDFs (frag-report)
 lib/fragmentation.ts      fragmentation events (from the FG API), histories, an event's data set per snapshot
 lib/fragHistoryServer.ts  Space-Track history download, reduction and storage (server only)
+pages/api/gcat-*.ts       SATRAN: stored payload list (gcat-data), GCAT download (gcat-update)
+lib/gcatServer.ts         GCAT psatcat download, reduction to the SATRAN payload list, storage (server only)
+lib/satran.ts             SATRAN model: payload kinds, filters, access geometry, sites, windows, gaps, CSV
+lib/satranScan.ts         SATRAN scan front end (satran.worker.ts: SGP4 and access windows per worker)
 lib/spaceTrack.ts         Space-Track sign-in and queries (server only)
 lib/privateStore.ts       private Blob folder (local data/ fallback) for stored files
 vercel.json               Vercel Cron schedule for the EU SST refresh
@@ -508,7 +561,7 @@ Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, Pro
 Components/PlotDock.tsx   resizable dock for the plots; RicPlot.tsx (relative motion), WaterfallPlot.tsx (GEO),
                           GabbardPlot.tsx and FragCloudPlot.tsx (fragmentations)
 Components/DataSources.tsx  data-source indicator (bottom left)
-Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO, Fragmentations), the
+Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO, Fragmentations, SATRAN), the
                           object picker, and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
                           scenario overlays, background scans, frame capture, 3D/2D view
@@ -517,7 +570,7 @@ lib/sensorReach.ts        sensor-reach scan (could see / could detect over a win
 Components/ReachBar.tsx   bottom bar of the sensor-reach view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
 lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding), GEO (ring, waterfall) and
-                          fragmentation (roles, breakup point, osculating elements) overlays
+                          fragmentation (roles, breakup point, osculating elements) and SATRAN (sites, in view) overlays
 lib/conjunction.ts        closest-approach search and RIC decomposition (SGP4, f64)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
@@ -579,6 +632,8 @@ Rebuild it with `python3 scripts/build_countries.py <folder with the two GeoJSON
 ## Resources
 
 - sgp4.gl: [github.com/Kayhan-Space/sgp4gl](https://github.com/Kayhan-Space/sgp4gl) · [npm](https://www.npmjs.com/package/sgp4.gl)
+- GCAT, General Catalog of Artificial Space Objects (J. McDowell, CC-BY-4.0):
+  [planet4589.org/space/gcat](https://planet4589.org/space/gcat)
 - Natural Earth: [naturalearthdata.com](https://www.naturalearthdata.com/) (public domain)
 - Mediabunny (video encoding, MPL-2.0): [mediabunny.dev](https://mediabunny.dev/)
 - Barebones Cesium + Next.js example: [github.com/hyundotio/next-ts-pagerouter-cesium-example](https://github.com/hyundotio/next-ts-pagerouter-cesium-example)

@@ -342,6 +342,7 @@ export class SceneEngine {
   private sampledMs = 0;
   private skippedMs = 0;
   private epochs = 0;
+  private groundPick: ((latDeg: number, lonDeg: number) => void) | null = null;
   private lagMs = 0;
 
   // Selection & overlays
@@ -502,6 +503,16 @@ export class SceneEngine {
 
     this.handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
     this.handler.setInputAction((e: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+      if (this.groundPick) {
+        // A point on the ground was asked for (e.g. a SATRAN site): not a selection.
+        const at = this.viewer.camera.pickEllipsoid(e.position, this.viewer.scene.globe.ellipsoid);
+        if (!at) return;
+        const c = Cesium.Cartographic.fromCartesian(at);
+        const cb = this.groundPick;
+        this.pickGroundOnce(null);
+        cb(Cesium.Math.toDegrees(c.latitude), Cesium.Math.toDegrees(c.longitude));
+        return;
+      }
       this.opts.onSelect?.(this.pickIndex(e.position));
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
     this.handler.setInputAction((e: Cesium.ScreenSpaceEventHandler.MotionEvent) => {
@@ -2248,6 +2259,16 @@ export class SceneEngine {
       offset: new Cesium.HeadingPitchRange(0, -35 * DEG, 4e6),
       duration: 1.5,
     });
+  }
+
+  /** The next click on the globe or map reports its ground point instead of selecting (null: cancel). */
+  pickGroundOnce(cb: ((latDeg: number, lonDeg: number) => void) | null) {
+    this.groundPick = cb;
+    this.viewer.scene.canvas.style.cursor = cb ? "crosshair" : "";
+  }
+
+  get pickingGround(): boolean {
+    return !!this.groundPick;
   }
 
   private pickIndex(pos: Cesium.Cartesian2): number | null {

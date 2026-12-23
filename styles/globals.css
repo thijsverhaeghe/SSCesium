@@ -2363,7 +2363,8 @@ a.ui-btn {
 }
 
 /* ------------------------------------------------------------- responsive */
-@media (max-width: 1440px) {
+/* Eight tabs with labels need about 1,520 px beside the panel and the map buttons. */
+@media (max-width: 1520px) {
   .scenario-bar__pill button:not(.is-active) .scenario-bar__label {
     display: none;
   }
@@ -2757,4 +2758,151 @@ button.ric__legend-item {
   grid-template-columns: auto 1fr;
   gap: 5px 8px;
   align-items: center;
+}
+
+/* ------------------------------------------------------------- SATRAN tab */
+.satran-sites {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 3px;
+}
+.satran-site {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 6px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.satran-site:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.satran-site.is-off {
+  opacity: 0.55;
+}
+.satran-site__name {
+  display: grid;
+  min-width: 0;
+}
+.satran-site__name b,
+.satran-site__name small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.satran-site__name small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.satran-form {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  margin: 4px 0 8px;
+}
+.satran-form__grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.8fr;
+  gap: 6px;
+}
+.satran-form__grid label {
+  display: grid;
+  gap: 2px;
+}
+.satran-now {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--good);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin: 8px 0;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.satran-now.is-now {
+  border-left-color: #ffe066;
+  background: rgba(255, 224, 102, 0.07);
+}
+.satran-list .ui-vlist {
+  height: 290px;
+  flex: none;
+  margin-top: 8px;
+}
+.satran-row {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 78px 1fr auto;
+  gap: 8px;
+  align-items: center;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  background: transparent;
+  color: var(--text);
+  padding: 0 9px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+.satran-row:hover,
+.satran-row:focus-visible {
+  background: rgba(255, 255, 255, 0.05);
+}
+.satran-row.is-now {
+  background: rgba(255, 224, 102, 0.08);
+  box-shadow: inset 2px 0 0 #ffe066;
+}
+.satran-row__time,
+.satran-row__name {
+  display: grid;
+  min-width: 0;
+}
+.satran-row__time b {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+.satran-row__time small,
+.satran-row__name small {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.satran-row__name b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.satran-badge {
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid;
+  min-width: 34px;
+  text-align: center;
+}
+.satran-gaps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0;
+  align-items: center;
+}
+.satran-gaps > b {
+  width: 100%;
+}
+.satran-gap {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid rgba(61, 220, 132, 0.45);
+  background: rgba(61, 220, 132, 0.08);
 }

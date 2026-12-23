@@ -45,6 +45,13 @@ const ICONS: Record<ScenarioId, React.ReactNode> = {
       <path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3M6 6l2.1 2.1M15.9 15.9 18 18M18 6l-2.1 2.1M8.1 15.9 6 18" />
     </svg>
   ),
+  // An eye: who can see us
+  satran: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M2.5 12s3.6-6.2 9.5-6.2 9.5 6.2 9.5 6.2-3.6 6.2-9.5 6.2S2.5 12 2.5 12z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </svg>
+  ),
   // Ring around the Earth with a satellite
   geo: (
     <svg viewBox="0 0 24 24" aria-hidden="true">

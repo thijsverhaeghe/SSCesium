@@ -2,7 +2,7 @@
 // mode, base map, …), filters and the catalogue are shared by all scenarios;
 // each scenario adds its own overlay and settings on top.
 
-export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo" | "fragmentation";
+export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo" | "fragmentation" | "satran";
 
 export const SCENARIOS: { id: ScenarioId; label: string; short: string; description: string }[] = [
   { id: "catalogue", label: "Catalogue", short: "Catalogue", description: "All objects, with filters" },
@@ -12,6 +12,12 @@ export const SCENARIOS: { id: ScenarioId; label: string; short: string; descript
   { id: "conjunction", label: "Conjunctions and RPO", short: "Conjunctions", description: "Close approaches and relative motion between objects" },
   { id: "geo", label: "GEO belt", short: "GEO", description: "Geostationary objects: waterfall plot of longitude over time" },
   { id: "fragmentation", label: "Fragmentations (EU SST)", short: "Fragmentations", description: "EU SST fragmentation events: the parent and its fragments at the time of the event" },
+  {
+    id: "satran",
+    label: "SATRAN",
+    short: "SATRAN",
+    description: "Satellite reconnaissance advance notice: when imaging, radar and SIGINT satellites can observe your sites (indicative, open sources)",
+  },
 ];
 
 /** What the engine hands an overlay every frame. */

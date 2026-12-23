@@ -49,6 +49,33 @@ import {
   secondaryHex,
 } from "@/lib/scenarios/conjunctionOverlay";
 import { DEFAULT_GEO_SETTINGS, DRIFT_HEX, GeoOverlay, GeoSettings, INTEREST_HEX, Waterfall } from "@/lib/scenarios/geoOverlay";
+import { SITE_HEX, SatranOthers, SatranOverlay } from "@/lib/scenarios/satranOverlay";
+import {
+  DEFAULT_SATRAN_FILTER,
+  DEFAULT_SATRAN_MODEL,
+  KIND_HEX,
+  KIND_LABEL,
+  MarginWindow,
+  SATRAN_KINDS,
+  SATRAN_SETTINGS_KEY,
+  SITES_KEY,
+  SatranFilter,
+  SatranModel,
+  SatranPayloadList,
+  SatranResult,
+  SatranSite,
+  applyFilter,
+  buildCandidates,
+  inputKey,
+  parseSites,
+  sanitizeFilter,
+  sanitizeModel,
+  scanStepS,
+  siteSummary,
+  union,
+  withMargin,
+} from "@/lib/satran";
+import { runSatranScan } from "@/lib/satranScan";
 import {
   ANCHOR_MAX_KM,
   BREAKUP_HEX,
@@ -107,6 +134,7 @@ import { DisplayPanel } from "./panels/DisplayPanel";
 import { ObjectsPanel } from "./panels/ObjectsPanel";
 import { DEFAULT_REENTRY_FILTERS, EusstState, ReentryFilters, ReentryPanel, eusstAgeTone, keepEvent } from "./panels/ReentryPanel";
 import { SensorPanel } from "./panels/SensorPanel";
+import { SatranDataState, SatranPanel, SatranSpanH } from "./panels/SatranPanel";
 
 type Tab = "scenario" | "objects" | "display" | "data";
 const STALE_MS = 14 * 86400000;
@@ -306,6 +334,7 @@ export default function App() {
     conjunction: "scenario",
     geo: "selected",
     fragmentation: "scenario",
+    satran: "scenario",
   });
   const orbitMode = orbitModes[scenario];
   const setOrbitMode = React.useCallback((m: OrbitMode) => setOrbitModes((prev) => ({ ...prev, [scenario]: m })), [scenario]);
@@ -362,6 +391,20 @@ export default function App() {
   const [geoLon, setGeoLon] = React.useState<[number, number]>([-180, 180]);
   const [showWaterfall, setShowWaterfall] = React.useState(true);
   const savedRegimes = React.useRef<Filters["regimes"] | null>(null);
+
+  // SATRAN scenario (the sites stay in this browser: local storage only)
+  const [satranData, setSatranData] = React.useState<SatranDataState>({ list: null, loading: false, error: null, tokenRequired: false, storage: true, nextUpdateMs: null });
+  const [satranSites, setSatranSitesState] = React.useState<SatranSite[]>([]);
+  const [satranFilter, setSatranFilter] = React.useState<SatranFilter>(DEFAULT_SATRAN_FILTER);
+  const [satranModel, setSatranModel] = React.useState<SatranModel>(DEFAULT_SATRAN_MODEL);
+  const [satranSpanH, setSatranSpanH] = React.useState<SatranSpanH>(24);
+  const [satranOthers, setSatranOthers] = React.useState<SatranOthers>("dim");
+  const [satranRun, setSatranRun] = React.useState<{ result: SatranResult; key: string } | null>(null);
+  const [satranProgress, setSatranProgress] = React.useState<number | null>(null);
+  const [satranError, setSatranError] = React.useState<string | null>(null);
+  const [satranOv, setSatranOv] = React.useState<SatranOverlay | null>(null);
+  const [groundPicking, setGroundPicking] = React.useState(false);
+  const satranJob = React.useRef<{ cancel: () => void } | null>(null);
 
   // Fragmentations scenario
   const [fragStore, setFragStore] = React.useState<FragStoreIndex | null>(null);
@@ -1019,6 +1062,186 @@ export default function App() {
   React.useEffect(() => geoOv?.setSettings(geoSettings), [geoOv, geoSettings]);
   React.useEffect(() => geoOv?.setInterest(geoInterest), [geoOv, geoInterest]);
   React.useEffect(() => geoOv?.setLonRange(geoLon), [geoOv, geoLon]);
+
+  // ---- SATRAN ----------------------------------------------------------------------
+  // Sites and settings are kept in this browser (local storage), never sent anywhere.
+  const satranLoaded = React.useRef(false);
+  React.useEffect(() => {
+    try {
+      const raw = localStorage.getItem(SITES_KEY);
+      if (raw) setSatranSitesState(parseSites(JSON.parse(raw)));
+    } catch {
+      // none, or unreadable
+    }
+    try {
+      const v = JSON.parse(localStorage.getItem(SATRAN_SETTINGS_KEY) ?? "null") as Record<string, unknown> | null;
+      if (v && typeof v === "object") {
+        setSatranFilter(sanitizeFilter(v.filter));
+        setSatranModel(sanitizeModel(v.model));
+        if (v.spanH === 24 || v.spanH === 72 || v.spanH === 168) setSatranSpanH(v.spanH);
+        if (v.others === "dim" || v.others === "hide" || v.others === "show") setSatranOthers(v.others);
+      }
+    } catch {
+      // defaults
+    }
+    satranLoaded.current = true;
+  }, []);
+  React.useEffect(() => {
+    if (!satranLoaded.current) return;
+    try {
+      localStorage.setItem(SATRAN_SETTINGS_KEY, JSON.stringify({ filter: satranFilter, model: satranModel, spanH: satranSpanH, others: satranOthers }));
+    } catch {
+      // private mode: not kept
+    }
+  }, [satranFilter, satranModel, satranSpanH, satranOthers]);
+  const setSatranSites = React.useCallback((sites: SatranSite[]) => {
+    setSatranSitesState(sites);
+    try {
+      if (sites.length) localStorage.setItem(SITES_KEY, JSON.stringify(sites));
+      else localStorage.removeItem(SITES_KEY);
+    } catch {
+      // private mode: kept until the page closes
+    }
+  }, []);
+
+  // The stored GCAT purposes (behind the site password; nothing about the sites is sent).
+  const loadSatranData = React.useCallback(async () => {
+    setSatranData((d) => ({ ...d, loading: true, error: null }));
+    try {
+      const res = await fetch("/api/gcat-data", { cache: "no-store" });
+      const j = await readApiJson(res);
+      if (!res.ok) throw new Error(apiMessage(j, "The satellite purposes could not be loaded"));
+      setSatranData({
+        list: (j.list as SatranPayloadList | null) ?? null,
+        loading: false,
+        error: null,
+        tokenRequired: !!j.updateTokenRequired,
+        storage: j.storage !== false,
+        nextUpdateMs: typeof j.nextUpdateMs === "number" ? j.nextUpdateMs : null,
+      });
+    } catch (e) {
+      setSatranData((d) => ({ ...d, loading: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  }, []);
+  const satranAsked = React.useRef(false);
+  React.useEffect(() => {
+    if (scenario !== "satran" || satranAsked.current) return;
+    satranAsked.current = true;
+    void loadSatranData();
+  }, [scenario, loadSatranData]);
+
+  const satranCands = React.useMemo(() => buildCandidates(satranData.list, objects), [satranData.list, objects]);
+  const satranSats = React.useMemo(() => applyFilter(satranCands, satranFilter), [satranCands, satranFilter]);
+  const satranKey = React.useMemo(() => inputKey(satranSites, satranSats, satranModel, satranSpanH), [satranSites, satranSats, satranModel, satranSpanH]);
+  const satranWindows = React.useMemo<MarginWindow[]>(() => (satranRun ? withMargin(satranRun.result) : []), [satranRun]);
+  // Another catalogue: the windows refer to its indices, so they are dropped.
+  React.useEffect(() => {
+    satranJob.current?.cancel();
+    satranJob.current = null;
+    setSatranRun(null);
+    setSatranProgress(null);
+  }, [objects]);
+
+  const computeSatran = React.useCallback(() => {
+    if (!engine) return;
+    const sites = satranSites.filter((x) => x.enabled);
+    if (!sites.length || !satranSats.length) return;
+    satranJob.current?.cancel();
+    const t0 = Math.floor(engine.simMs() / 60000) * 60000;
+    const t1 = t0 + satranSpanH * 3600e3;
+    const key = satranKey;
+    let shown = -1;
+    setSatranProgress(0);
+    setSatranError(null);
+    const job = runSatranScan({ sats: satranSats, objects, sites, t0, t1, stepS: scanStepS(t1 - t0), model: satranModel }, (f) => {
+      const pct = Math.floor(f * 40);
+      if (pct === shown) return;
+      shown = pct;
+      setSatranProgress(f);
+    });
+    satranJob.current = job;
+    job.promise
+      .then((result) => {
+        if (satranJob.current !== job) return;
+        satranJob.current = null;
+        setSatranRun({ result, key });
+        setSatranProgress(null);
+      })
+      .catch((e) => {
+        if (satranJob.current === job) satranJob.current = null;
+        if (e instanceof Error && e.message === "cancelled") return;
+        setSatranProgress(null);
+        setSatranError(`The windows could not be computed: ${e instanceof Error ? e.message : String(e)}`);
+      });
+  }, [engine, satranSites, satranSats, satranSpanH, satranModel, satranKey, objects]);
+  const cancelSatran = React.useCallback(() => {
+    satranJob.current?.cancel();
+    satranJob.current = null;
+    setSatranProgress(null);
+  }, []);
+  // Computed when the tab opens and again (shortly after) when the sites or settings change.
+  React.useEffect(() => {
+    if (scenario !== "satran" || !engine || !satranData.list) return;
+    if (satranRun?.key === satranKey) return;
+    const id = window.setTimeout(computeSatran, satranRun ? 900 : 150);
+    return () => window.clearTimeout(id);
+  }, [scenario, engine, satranData.list, satranRun, satranKey, computeSatran]);
+
+  const satranRef = React.useRef({ satranSites, satranSats, satranRun, satranOthers });
+  satranRef.current = { satranSites, satranSats, satranRun, satranOthers };
+  React.useEffect(() => {
+    if (!engine || !catalog || scenario !== "satran") return;
+    const r = satranRef.current;
+    const ov = new SatranOverlay(engine);
+    engine.setOverlay(ov);
+    ov.setSites(r.satranSites);
+    ov.setThreats(r.satranSats);
+    ov.setWindows(r.satranRun ? withMargin(r.satranRun.result) : []);
+    ov.setOthers(r.satranOthers);
+    setSatranOv(ov);
+    ov.flyToSites(engine.currentViewMode === "2d");
+    return () => {
+      engine.pickGroundOnce(null);
+      setGroundPicking(false);
+      if (engine.currentOverlay === ov) engine.setOverlay(null);
+      setSatranOv(null);
+    };
+  }, [engine, catalog, scenario]);
+  React.useEffect(() => satranOv?.setSites(satranSites), [satranOv, satranSites]);
+  // The first site added: frame it (the tab opened on the home view without sites).
+  const satranSiteCount = React.useRef(0);
+  React.useEffect(() => {
+    if (satranSiteCount.current === 0 && satranSites.length > 0) satranOv?.flyToSites(flat);
+    satranSiteCount.current = satranSites.length;
+  }, [satranSites.length, satranOv, flat]);
+  React.useEffect(() => satranOv?.setThreats(satranSats), [satranOv, satranSats]);
+  React.useEffect(() => satranOv?.setWindows(satranWindows), [satranOv, satranWindows]);
+  React.useEffect(() => satranOv?.setOthers(satranOthers), [satranOv, satranOthers]);
+
+  /** The next click on the globe or map gives a site's position (null: cancel). */
+  const pickGround = React.useCallback(
+    (cb: ((latDeg: number, lonDeg: number) => void) | null) => {
+      if (!engine) return;
+      if (!cb) {
+        engine.pickGroundOnce(null);
+        setGroundPicking(false);
+        return;
+      }
+      setGroundPicking(true);
+      engine.pickGroundOnce((lat, lon) => {
+        setGroundPicking(false);
+        cb(lat, lon);
+      });
+    },
+    [engine]
+  );
+  const goToSatranWindow = (w: MarginWindow) => {
+    if (!engine) return;
+    engine.setPlaying(false);
+    // A second into the window: the clock keeps time to about a millisecond.
+    engine.setTime(Math.min(w.b, w.a + 1000));
+    setSelected(w.i);
+  };
   const geoCssCache = React.useRef(new Map<number, string>());
   const geoColorOf = React.useCallback(
     (i: number, slot: number) => {
@@ -1330,6 +1553,7 @@ export default function App() {
       return fitTo(a, b);
     }
     if (scenario === "country" && scanResult) return fitTo(scanResult.range[0], scanResult.range[1]);
+    if (scenario === "satran" && satranRun) return fitTo(satranRun.result.t0, Math.min(satranRun.result.t1, satranRun.result.t0 + 24 * HOUR));
     if (scenario === "conjunction" && conjSetup.window[1] > conjSetup.window[0]) return fitTo(conjSetup.window[0], conjSetup.window[1]);
     if (scenario === "geo" && geoFor) return fitTo(geoFor[0], geoFor[1]);
     if (scenario === "fragmentation" && fragEvent) {
@@ -1338,7 +1562,7 @@ export default function App() {
     }
     if (scenario === "sensor" && snap?.sensor.startedMs) return fitTo(snap.sensor.startedMs, Math.max(t, snap.sensor.startedMs + HOUR));
     setRange([t - 3 * HOUR, t + 3 * HOUR]);
-  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor, fragEvent]);
+  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor, fragEvent, satranRun]);
 
   const focusEvent = (e: ReentryEvent) => {
     if (!engine) return;
@@ -1584,6 +1808,42 @@ export default function App() {
       }
       return rows;
     }
+    if (scenario === "satran" && satranRun) {
+      // One row per site: the windows merged per kind (a SIGINT row is nearly continuous).
+      const r = satranRun.result;
+      const hm = (ms: number) => fmtUtc(ms).slice(11, 19);
+      return r.sites.slice(0, MAX_TRACK_ROWS).map((site, j) => {
+        const mine = satranWindows.filter((w) => w.site === j);
+        const items: TimeTrack["items"] = [];
+        for (const k of SATRAN_KINDS) {
+          const list = mine.filter((w) => w.kind === k);
+          let p = 0;
+          for (const [a, b] of union(list.map((w) => [w.a, w.b]))) {
+            const names: string[] = [];
+            let n = 0;
+            for (; p < list.length && list[p].a <= b; p++) {
+              n++;
+              if (names.length < 3) names.push(objects[list[p].i]?.name ?? "");
+            }
+            items.push({
+              key: `${k}-${a}`,
+              start: a,
+              end: Math.max(b, a + 1000),
+              color: KIND_HEX[k],
+              title: `${KIND_LABEL[k]}: ${names.join(", ")}${n > names.length ? ` and ${n - names.length} more` : ""}, ${fmtUtc(a)} – ${hm(b)} (double-click to jump)`,
+            });
+          }
+        }
+        const sum = siteSummary(mine, r.t0, r.t1, 30 * 60e3);
+        return {
+          id: `site-${j}`,
+          label: site.name,
+          sublabel: `${fmtInt(mine.length)} windows · ${Math.round(sum.coveredFraction * 100)}% observable`,
+          color: SITE_HEX,
+          items,
+        };
+      });
+    }
     if (scenario === "sensor" && engine?.sensor && range && sensorCfg.kind === "radar") {
       // A radar observes day and night: only when the simulation runs.
       return snap?.sensor.startedMs
@@ -1629,7 +1889,7 @@ export default function App() {
     }
     return [];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, sensorCfg.kind, sensorCfg.site, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf, fragEvent, eventActive, fragSet]);
+  }, [scenario, shownEvents, selectedEvent, selectEvent, countryOv, scanResult, countryTick, objects, selected, engine, range, sensorCfg.maxSunElevationDeg, sensorCfg.kind, sensorCfg.site, snap?.sensor.startedMs, analyses, shownConj, activeConj, geoFor, geoWf, fragEvent, eventActive, fragSet, satranRun, satranWindows]);
 
   const tracksTitle =
     scenario === "reentry"
@@ -1646,10 +1906,18 @@ export default function App() {
               ? "GEO"
               : scenario === "fragmentation"
                 ? "Fragmentation (EU SST) · element sets (Space-Track)"
-                : undefined;
+                : scenario === "satran" && satranRun
+                  ? `SATRAN windows per site (margin ±${satranRun.result.model.marginS} s)`
+                  : undefined;
 
   // ---- Legend and capture caption -----------------------------------------------
   const scenarioLegend = React.useMemo<LegendEntry[] | null>(() => {
+    if (scenario === "satran") {
+      const out: LegendEntry[] = satranFilter.kinds.map((k) => ({ color: KIND_HEX[k], label: `${KIND_LABEL[k]} (larger: can observe a site now)` }));
+      out.push({ color: SITE_HEX, label: "Sites" });
+      if (satranOthers === "dim") out.push({ color: "#8b98ab", label: "Other objects (dimmed)" });
+      return out;
+    }
     if (scenario === "country") {
       return [
         { color: INSIDE_HEX, label: `Over ${countryUnit?.name ?? "the country"} (< ${fmtInt(countrySettings.columnKm)} km)` },
@@ -1703,7 +1971,7 @@ export default function App() {
       return out;
     }
     return null;
-  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch, conjSetup, objects, geoSettings.colorBy, geoInterest.length, display.colorMode, topCountries, eventActive, fragSet, fragSettings, fragAtEvent]);
+  }, [scenario, countryUnit, countrySettings.columnKm, countrySettings.others, shownEvents, reSettings.showAois, selectedMatch, conjSetup, objects, geoSettings.colorBy, geoInterest.length, display.colorMode, topCountries, eventActive, fragSet, fragSettings, fragAtEvent, satranFilter.kinds, satranOthers]);
 
   const captureSpec = (): OverlaySpec => {
     const t = SCENARIOS.find((s) => s.id === scenario)!;
@@ -1732,6 +2000,10 @@ export default function App() {
         { color: "#ffe066", label: "Detectable now" },
         { color: "#3ddc84", label: "Observed" },
       ];
+    } else if (scenario === "satran") {
+      const names = satranSites.filter((x) => x.enabled).map((x) => x.name);
+      title = `SATRAN${names.length ? ` · ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3}` : ""}` : ""}`;
+      subtitle = `${fmtInt(satranSats.length)} satellites (${satranFilter.kinds.map((k) => KIND_LABEL[k]).join(", ")}) · indicative, open sources: GCAT purposes, Space-Track orbits`;
     } else if (scenario === "country") {
       title = `Overflights · ${countryUnit?.name ?? ""}`;
       subtitle = `Objects below ${fmtInt(countrySettings.columnKm)} km over ${countryUnit?.name ?? "the country"} · orbital data: Space-Track.org`;
@@ -1936,6 +2208,26 @@ export default function App() {
       tone: !eusst.dataset ? "bad" : eusstTone,
     });
   }
+  if (scenario === "satran") {
+    const l = satranData.list;
+    dataSources.push({
+      key: "gcat",
+      label: "Satellite purposes",
+      value: "GCAT payload catalogue (J. McDowell, planet4589.org, CC-BY-4.0)",
+      short: "GCAT",
+      timeMs: l ? Date.parse(l.generated) : null,
+      detail: l
+        ? `${fmtInt(l.rows.length)} operating imaging, radar, SIGINT and early-warning payloads${l.gcatUpdated ? ` (GCAT of ${l.gcatUpdated})` : ""}; stored on this site, the age is that of the download.`
+        : "Not downloaded yet: Update at the top of the SATRAN tab.",
+      tone: l ? "ok" : "bad",
+    });
+    dataSources.push({
+      key: "satran",
+      label: "Windows",
+      value: "Generic sensor models and SGP4, computed in this browser (indicative, not an official SATRAN product)",
+      short: "SATRAN model",
+    });
+  }
   if (scenario === "country" || scenario === "reentry") dataSources.push({ key: "borders", label: "Borders", value: "Natural Earth 1:10m (simplified)", short: "Natural Earth" });
   if (scenario === "sensor" || reachScreen) {
     dataSources.push({
@@ -1957,6 +2249,7 @@ export default function App() {
     else if (scenario === "conjunction" && conjSetup.primary !== null) conjOv?.flyToPrimary();
     else if (scenario === "geo") geoOv?.flyToLonRange(geoLon, flat);
     else if (scenario === "fragmentation" && fragAtEvent && fragOv?.breakup) fragOv.flyToBreakup(flat);
+    else if (scenario === "satran" && satranSites.length) satranOv?.flyToSites(flat);
     else engine.flyHome();
   };
 
@@ -1971,7 +2264,9 @@ export default function App() {
             ? { icon: "target" as const, title: "Show the plot's longitudes of the GEO belt", onClick: () => geoOv?.flyToLonRange(geoLon, flat) }
             : scenario === "fragmentation"
               ? { icon: "target" as const, title: "View the breakup point", onClick: () => fragOv?.flyToBreakup(flat), disabled: !fragAtEvent || !fragOv?.breakup }
-              : { icon: "telescope" as const, title: `Sensor view (${sensorCfg.site.name})`, onClick: () => engine?.flyToSensor() };
+              : scenario === "satran"
+                ? { icon: "target" as const, title: "View the SATRAN sites", onClick: () => satranOv?.flyToSites(flat), disabled: !satranSites.length }
+                : { icon: "telescope" as const, title: `Sensor view (${sensorCfg.site.name})`, onClick: () => engine?.flyToSensor() };
 
   return (
     <div className={`app${movieOpen ? " app--framing" : ""}${plotShown ? " app--plot" : ""}`}>
@@ -2062,6 +2357,12 @@ export default function App() {
                       {fmtInt(countryOv.nowInside().length)} over {countryUnit?.id}
                     </span>
                   )}
+                  {scenario === "satran" && satranOv && satranRun && (
+                    <span className="sidebar__status-country" title="Selected satellites that can observe one of the sites now">
+                      <span className="ui-dot" style={{ background: KIND_HEX[satranFilter.kinds[0] ?? "optical"] }} />
+                      {fmtInt(satranOv.inViewNow().length)} in view
+                    </span>
+                  )}
                 </div>
                 <nav className="tabs" role="tablist" style={{ gridTemplateColumns: `repeat(${tabs.length}, 1fr)` }}>
                   {tabs.map((t) => (
@@ -2144,6 +2445,38 @@ export default function App() {
                       scanRangeDone={scanResult?.range ?? null}
                       orbitMode={orbitMode}
                       onOrbitMode={setOrbitMode}
+                    />
+                  )}
+                  {tab === "scenario" && scenario === "satran" && (
+                    <SatranPanel
+                      data={satranData}
+                      onReloadData={loadSatranData}
+                      candidates={satranCands}
+                      selectedSats={satranSats}
+                      filter={satranFilter}
+                      onFilter={(f) => setSatranFilter((prev) => ({ ...prev, ...f }))}
+                      model={satranModel}
+                      onModel={(m) => setSatranModel((prev) => ({ ...prev, ...m }))}
+                      sites={satranSites}
+                      onSites={setSatranSites}
+                      spanH={satranSpanH}
+                      onSpanH={setSatranSpanH}
+                      result={satranRun?.result ?? null}
+                      windows={satranWindows}
+                      stale={!!satranRun && satranRun.key !== satranKey}
+                      progress={satranProgress}
+                      error={satranError}
+                      onCompute={computeSatran}
+                      onCancel={cancelSatran}
+                      objects={objects}
+                      simMs={snap?.simMs ?? Date.now()}
+                      onWindow={goToSatranWindow}
+                      picking={groundPicking}
+                      onPick={pickGround}
+                      others={satranOthers}
+                      onOthers={setSatranOthers}
+                      onViewSites={() => satranOv?.flyToSites(flat)}
+                      inViewNow={satranOv?.inViewNow().length ?? 0}
                     />
                   )}
                   {tab === "scenario" && scenario === "reentry" && (
