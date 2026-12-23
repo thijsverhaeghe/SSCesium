@@ -4,6 +4,7 @@ import path from "path";
 import { GpRecord, gpRecordsToCatalogFiles } from "@/lib/catalog";
 import { isAuthorized } from "@/lib/siteAuth";
 import { BLOB_DIR } from "@/lib/catalogStore";
+import { NO_STORAGE_MESSAGE, blobConfigured } from "@/lib/privateStore";
 import { ST_BASE, spaceTrackLogin as login } from "@/lib/spaceTrack";
 
 // Downloads the current Space-Track GP catalogue (on-orbit objects with an
@@ -53,7 +54,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   const isVercel = process.env.VERCEL === "1";
-  const hasBlob = !!process.env.BLOB_READ_WRITE_TOKEN;
+  const hasBlob = blobConfigured();
+  if (isVercel && !hasBlob) return res.status(503).json({ message: NO_STORAGE_MESSAGE, storageType: "none" });
 
   try {
     const cookie = await login(username, password);

@@ -26,6 +26,7 @@ import {
   isFragEventId,
   tleEpochMs,
 } from "./fragmentation";
+import { Budget } from "./budget";
 import { PrivateFolder, StoreKind } from "./privateStore";
 import { spaceTrackLogin, spaceTrackLogout, spaceTrackQuery } from "./spaceTrack";
 
@@ -36,7 +37,10 @@ const fileOf = (eventId: string) => `${eventId}.json.gz`;
 export const MIN_GAP_MS = 30e3;
 /** An event's history again only after this long, and only if Space-Track has had new data since. */
 export const REFRESH_MS = 24 * 3600e3;
-const BUDGET_MS = 42e3; // no more snapshot queries after this (functions stop at 60 s)
+// One download must be stored before Vercel stops the function (maxDuration 60 s; see lib/budget.ts).
+const HARD_MS = 48e3; // no Space-Track request runs past this; then the result is stored
+const LATER_BY_MS = 38e3; // later snapshots (optional) are queried only before this
+const QUERY_MS = 30e3; // longest wait for one Space-Track answer
 const PAUSE_MS = 1500; // between two queries
 const TRACK_STEP_MS = 6 * 3600e3; // parents' element sets kept over the event window: at most one per 6 h
 
@@ -132,8 +136,8 @@ export async function downloadHistory(
   ev: FragEvent,
   creds: { username: string; password: string },
   nowMs = Date.now()
-): Promise<{ history: FragHistory; storage: StoreKind; queries: number; skipped: string[] }> {
-  const t0 = Date.now();
+): Promise<{ history: FragHistory; storage: StoreKind; queries: number; skipped: string[]; timings: string }> {
+  const budget = new Budget(HARD_MS);
   const launches = eventLaunches(ev);
   if (!launches.length) throw new Error("EU SST gives no international designator for this event's parent, so its pieces cannot be found.");
   const parents = ev.parents.map((p) => p.norad).filter((n): n is number => n !== null);
@@ -145,13 +149,15 @@ export async function downloadHistory(
   const skipped: string[] = [];
   let queries = 0;
 
-  const cookie = await spaceTrackLogin(creds.username, creds.password);
+  const cookie = await spaceTrackLogin(creds.username, creds.password, budget.timeout(20e3));
+  budget.lap("login");
   try {
     for (const launch of launches) {
       // Every piece of the launch (including decayed ones: their decay date tells whether they were there).
       if (queries) await sleep(PAUSE_MS);
-      const satcatText = await spaceTrackQuery(cookie, `class/satcat/INTLDES/^${launch}/orderby/NORAD_CAT_ID%20asc/format/json`);
+      const satcatText = await spaceTrackQuery(cookie, `class/satcat/INTLDES/^${launch}/orderby/NORAD_CAT_ID%20asc/format/json`, budget.timeout(QUERY_MS));
       queries++;
+      budget.lap(`satcat ${launch}`);
       let rows: SatcatRow[] = [];
       try {
         const parsed = JSON.parse(satcatText || "[]");
@@ -179,17 +185,30 @@ export async function downloadHistory(
       }
 
       for (const w of windows) {
-        if (w.id !== "event" && Date.now() - t0 > BUDGET_MS) {
+        // Later snapshots are optional: skipped when time is short (download again later for them).
+        const later = w.id !== "event";
+        if (later && (budget.elapsed() > LATER_BY_MS || budget.left() < 8e3)) {
           if (!skipped.includes(w.id)) skipped.push(w.id);
           continue;
         }
         await sleep(PAUSE_MS);
         const to = Math.min(w.toMs, nowMs + DAY);
-        const text = await spaceTrackQuery(
-          cookie,
-          `class/gp_history/OBJECT_ID/^${launch}/EPOCH/${ymd(w.fromMs)}--${ymd(to + DAY)}/orderby/EPOCH%20asc/format/tle`
-        );
+        let text: string;
+        try {
+          text = await spaceTrackQuery(
+            cookie,
+            `class/gp_history/OBJECT_ID/^${launch}/EPOCH/${ymd(w.fromMs)}--${ymd(to + DAY)}/orderby/EPOCH%20asc/format/tle`,
+            budget.timeout(QUERY_MS)
+          );
+        } catch (e) {
+          // The event window is needed; a slow later snapshot is left for another download.
+          if (!later) throw e;
+          console.warn(`Space-Track ${w.id} snapshot of ${launch} skipped:`, e instanceof Error ? e.message : e);
+          if (!skipped.includes(w.id)) skipped.push(w.id);
+          continue;
+        }
         queries++;
+        budget.lap(`${w.id} ${launch}`);
         const list = parseTle(text).filter((s) => s.epochMs >= w.fromMs && s.epochMs <= w.toMs);
         const prev = sets.get(w.id) ?? [];
         sets.set(w.id, prev.concat(list));
@@ -261,5 +280,6 @@ export async function downloadHistory(
   };
   const body = zlib.gzipSync(Buffer.from(JSON.stringify(history)));
   const storage = await folder.put(fileOf(ev.eventId), body, "application/gzip");
-  return { history, storage, queries, skipped };
+  budget.lap("stored");
+  return { history, storage, queries, skipped, timings: budget.summary() };
 }

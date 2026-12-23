@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { isAuthorized } from "@/lib/siteAuth";
 import { eusstToken, fetchFgReportPdf, fgPdfFolder, isDownloadId, loadDataset } from "@/lib/eusstServer";
+import { NO_STORAGE_MESSAGE, storageAvailable } from "@/lib/privateStore";
 
 // EU SST fragmentation report PDFs, behind the site password.
 //   GET ?id=<product id>  opens a stored PDF (never calls EU SST).
@@ -40,6 +41,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!isDownloadId(id)) return res.status(400).json({ message: "Invalid product id" });
   if (!username || !password) return res.status(400).json({ message: "Your EU SST username and password are required" });
+  if (!storageAvailable()) return res.status(503).json({ message: NO_STORAGE_MESSAGE, stored: false });
   try {
     const { dataset } = await loadDataset();
     const known = dataset?.fg?.some((e) => e.products.some((p) => p.id === id));
@@ -48,10 +50,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const token = await eusstToken({ username, password });
     const bytes = await fetchFgReportPdf(token, id);
     const storage = await fgPdfFolder.put(`${id}.pdf`, Buffer.from(bytes), "application/pdf");
-    return res.status(200).json({
-      message: storage === "none" ? "Downloaded, but no persistent storage is configured (set up Vercel Blob)." : "Report stored.",
-      stored: storage !== "none",
-    });
+    if (storage === "none") {
+      return res.status(500).json({
+        message: "Downloaded from EU SST, but this server has no storage, so nothing was kept: connect a Vercel Blob store to the project (Storage tab) and redeploy.",
+        stored: false,
+      });
+    }
+    return res.status(200).json({ message: "Report stored.", stored: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("frag-report download failed:", message);

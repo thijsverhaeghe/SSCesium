@@ -12,6 +12,7 @@ import {
   snapshotLabel,
   tleEpochMs,
 } from "@/lib/fragmentation";
+import { apiMessage, readApiJson } from "@/lib/apiJson";
 import { MU_EARTH, R_EARTH } from "@/lib/astro";
 import { fmtDuration, fmtInt, fmtUtc } from "@/lib/format";
 import {
@@ -201,9 +202,9 @@ async function postJson(url: string, body: object, token: string): Promise<{ ok:
     headers: { "Content-Type": "application/json", ...(token ? { "x-update-token": token } : {}) },
     body: JSON.stringify(body),
   });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, text: j.error ? `${j.message}: ${j.error}` : (j.message ?? `HTTP ${res.status}`) };
-  return { ok: true, text: j.message ?? "Done." };
+  const j = await readApiJson(res);
+  if (!res.ok) return { ok: false, text: apiMessage(j, `HTTP ${res.status}`) };
+  return { ok: true, text: apiMessage(j, "Done.") };
 }
 
 /** Where the orbits of the event come from, and the Space-Track download. */

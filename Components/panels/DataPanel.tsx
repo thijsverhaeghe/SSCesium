@@ -2,6 +2,7 @@ import React from "react";
 import type { Catalog } from "@/lib/catalog";
 import type { EngineSnapshot } from "@/lib/engine";
 import type { BackendPreference } from "@/lib/propagator";
+import { apiMessage, readApiJson } from "@/lib/apiJson";
 import { fmtDuration, fmtInt, fmtUtc } from "@/lib/format";
 import { Button, KeyValue, Section, Segmented } from "../ui/controls";
 
@@ -45,13 +46,13 @@ export function DataPanel({
         headers: { "Content-Type": "application/json", ...(token ? { "x-update-token": token } : {}) },
         body: JSON.stringify({ username, password }),
       });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error ? `${result.message}: ${result.error}` : result.message);
+      const result = await readApiJson(res);
+      if (!res.ok) throw new Error(apiMessage(result, "Update failed"));
       setPassword("");
       if (result.storageType === "none") {
-        setStatus({ ok: false, text: result.message });
+        setStatus({ ok: false, text: apiMessage(result, "Not stored.") });
       } else {
-        setStatus({ ok: true, text: `${result.message} Reloading…` });
+        setStatus({ ok: true, text: `${apiMessage(result, "Updated.")} Reloading…` });
         setTimeout(() => window.location.reload(), 1500);
       }
     } catch (err) {

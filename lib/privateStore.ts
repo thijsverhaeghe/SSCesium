@@ -11,8 +11,19 @@ import path from "path";
 
 export type StoreKind = "vercel-blob-private" | "vercel-blob-public" | "local-file" | "none";
 
-const onVercel = () => process.env.VERCEL === "1";
-const hasBlob = () => !!process.env.BLOB_READ_WRITE_TOKEN;
+export const onVercel = () => process.env.VERCEL === "1";
+/**
+ * A Vercel Blob store is connected to the project. Older connections set
+ * BLOB_READ_WRITE_TOKEN; newer ones set only BLOB_STORE_ID, and @vercel/blob
+ * then signs in with the deployment's OIDC token (VERCEL_OIDC_TOKEN). Either works.
+ */
+export const blobConfigured = () => !!process.env.BLOB_READ_WRITE_TOKEN?.trim() || !!process.env.BLOB_STORE_ID?.trim();
+const hasBlob = blobConfigured;
+/** Where this server keeps what it downloads: Vercel Blob on Vercel, data/ locally, nowhere on Vercel without Blob. */
+export const storageAvailable = () => (onVercel() ? blobConfigured() : true);
+/** The answer of a download route when there is nowhere to keep the download: it then asks nothing of the data source. */
+export const NO_STORAGE_MESSAGE =
+  "This server has no storage connected, so a download could not be kept: in Vercel, connect a Blob store to the project (Storage tab) and redeploy. Nothing was requested from the data source.";
 
 export interface StoredFile {
   name: string;

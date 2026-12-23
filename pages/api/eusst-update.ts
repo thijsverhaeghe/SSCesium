@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { isAuthorized } from "@/lib/siteAuth";
 import { minUpdateMinutes, nextUpdateAllowedMs, runUpdate } from "@/lib/eusstServer";
+import { NO_STORAGE_MESSAGE, storageAvailable } from "@/lib/privateStore";
 
 // Downloads the current EU SST re-entry predictions, Large vs. Large
 // conjunctions and fragmentation events and stores them for everyone using the
@@ -28,6 +29,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!username || !password) return res.status(400).json({ message: "Your EU SST username and password are required" });
   const creds = { username, password };
+  // Without storage the download would be lost: do not spend EU SST requests on it.
+  if (!storageAvailable()) return res.status(503).json({ message: NO_STORAGE_MESSAGE, storage: "none" });
 
   try {
     const next = await nextUpdateAllowedMs();
@@ -37,19 +40,32 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         nextUpdateMs: next,
       });
     }
-    const { dataset, storage, pdfsFetched } = await runUpdate(creds, "user-account");
+    const { dataset, storage, pdfsFetched, pdfsDeferred, timings } = await runUpdate(creds, "user-account");
     const upcoming = dataset.events.filter((e) => e.windowEndMs >= Date.now()).length;
+    // One line per update in the function logs (Vercel: Logs), without any account details.
+    console.log(
+      `eusst-update: storage ${storage}; ${dataset.events.length} re-entry, ${dataset.lvsl?.length ?? "no"} LvsL, ${dataset.fg?.length ?? "no"} fragmentation events; ${pdfsFetched} PDFs (${pdfsDeferred} deferred); ${timings}${
+        dataset.fgError ? `; FG error: ${dataset.fgError}` : ""
+      }`
+    );
+    if (storage === "none") {
+      return res.status(500).json({
+        message:
+          "Downloaded from EU SST, but this server has no storage, so nothing was kept: connect a Vercel Blob store to the project (Storage tab) and redeploy.",
+        storage,
+      });
+    }
     return res.status(200).json({
-      message:
-        storage === "none"
-          ? "Downloaded, but no persistent storage is configured (set up Vercel Blob)."
-          : `EU SST data updated: ${dataset.events.length} re-entry events, ${upcoming} current or upcoming${pdfsFetched ? `, ${pdfsFetched} new report PDF${pdfsFetched > 1 ? "s" : ""}` : ""}; ${
-              dataset.lvsl ? `${dataset.lvsl.length} Large vs. Large conjunction${dataset.lvsl.length === 1 ? "" : "s"}` : "Large vs. Large conjunctions unavailable"
-            }; ${dataset.fg ? `${dataset.fg.length} fragmentation event${dataset.fg.length === 1 ? "" : "s"}` : "fragmentation events unavailable"}.`,
+      message: `EU SST data updated: ${dataset.events.length} re-entry events, ${upcoming} current or upcoming${pdfsFetched ? `, ${pdfsFetched} new report PDF${pdfsFetched > 1 ? "s" : ""}` : ""}; ${
+        dataset.lvsl ? `${dataset.lvsl.length} Large vs. Large conjunction${dataset.lvsl.length === 1 ? "" : "s"}` : `Large vs. Large conjunctions unavailable (${dataset.lvslError ?? "unknown error"})`
+      }; ${dataset.fg ? `${dataset.fg.length} fragmentation event${dataset.fg.length === 1 ? "" : "s"}` : `fragmentation events unavailable (${dataset.fgError ?? "unknown error"})`}.${
+        pdfsDeferred ? ` ${pdfsDeferred} report PDF${pdfsDeferred > 1 ? "s" : ""} left for the next update.` : ""
+      }`,
       count: dataset.events.length,
       upcoming,
       storage,
       generated: dataset.generated,
+      fragmentations: dataset.fg?.length ?? null,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";

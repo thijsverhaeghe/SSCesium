@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { isAuthorized } from "@/lib/siteAuth";
 import { loadDataset, minUpdateMinutes, nextUpdateAllowedMs, scheduledRefreshConfigured } from "@/lib/eusstServer";
+import { storageAvailable } from "@/lib/privateStore";
 
 // Returns the stored EU SST re-entry data (never cached: it changes with each update).
 
@@ -15,6 +16,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       dataset,
       storage,
       clientConfigured: !!process.env.EUSST_CLIENT_ID,
+      // False on Vercel without a Blob store: updates could not be kept.
+      storageConfigured: storageAvailable(),
       minUpdateMinutes: minUpdateMinutes(),
       nextUpdateMs: await nextUpdateAllowedMs(),
       scheduledRefresh: scheduledRefreshConfigured(),

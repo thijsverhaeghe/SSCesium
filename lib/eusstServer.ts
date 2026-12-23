@@ -29,9 +29,10 @@ import {
   eventFromApi,
   historyItemFromProduct,
 } from "./eusst";
+import { Budget, timeoutError } from "./budget";
 import { eusstApiUrl } from "./eusstEndpoints";
 import { FragEvent, fragEventFromApi } from "./fragmentation";
-import { PrivateFolder } from "./privateStore";
+import { PrivateFolder, blobConfigured, onVercel } from "./privateStore";
 
 const TOKEN_URL = "https://portalidp.eusst.eu/realms/EUSST/protocol/openid-connect/token";
 const EVENT_DAYS = 150; // events updated within this many days
@@ -43,9 +44,14 @@ const LOCAL_FILE = path.join(process.cwd(), "data", "eusst-reentry.json");
 const LOCAL_PDF_DIR = path.join(process.cwd(), "data", "eusst-pdf");
 const PDF_WINDOW_DAYS = 3; // PDFs for reports whose window ended at most this long ago
 const PDFS_PER_UPDATE = 4; // new PDFs fetched per update (a few MB each)
-const UPDATE_BUDGET_MS = 32000; // no new PDF downloads after this (functions stop at 60 s)
 const FG_PDF_DAYS = 45; // latest fragmentation report PDFs published at most this long ago
 const FG_PDFS_PER_UPDATE = 2; // new fragmentation report PDFs fetched per update
+// One update must be stored before Vercel stops the function (maxDuration 60 s; see lib/budget.ts).
+const UPDATE_HARD_MS = 48000; // no EU SST request runs past this; then the dataset is saved
+const HISTORY_BY_MS = 22000; // per-event history requests (optional) start before this
+const PDF_BY_MS = 34000; // report PDF downloads (optional) start before this
+const REQUEST_MS = 20000; // longest wait for one EU SST answer
+const PDF_MS = 25000; // longest wait for one report PDF
 
 /** Minimum time between two updates, whoever triggers them (EUSST_MIN_UPDATE_MINUTES, default 30). */
 export function minUpdateMinutes(): number {
@@ -67,7 +73,7 @@ export function serverCredentials(): EusstCredentials | null {
   return username && password ? { username, password } : null;
 }
 
-export async function eusstToken(creds: EusstCredentials): Promise<string> {
+export async function eusstToken(creds: EusstCredentials, timeoutMs = REQUEST_MS): Promise<string> {
   const clientId = process.env.EUSST_CLIENT_ID;
   if (!clientId) throw new Error("EUSST_CLIENT_ID is not configured on the server");
   const body = new URLSearchParams({
@@ -78,11 +84,17 @@ export async function eusstToken(creds: EusstCredentials): Promise<string> {
     scope: "sstservices",
   });
   if (process.env.EUSST_CLIENT_SECRET) body.set("client_secret", process.env.EUSST_CLIENT_SECRET);
-  const res = await fetch(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
+  let res: Response;
+  try {
+    res = await fetch(TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    throw timeoutError(e, "EU SST sign-in", timeoutMs);
+  }
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -107,24 +119,41 @@ export class EusstHttpError extends Error {
   }
 }
 
-async function apiGet(token: string, pathAndQuery: string): Promise<unknown> {
-  const res = await fetch(eusstApiUrl(pathAndQuery), {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-  });
-  if (!res.ok) throw new EusstHttpError(`EU SST API ${pathAndQuery.split("?")[0]}: HTTP ${res.status}`, res.status);
-  return res.json();
+async function apiGet(token: string, pathAndQuery: string, timeoutMs = REQUEST_MS): Promise<unknown> {
+  const what = `EU SST API ${pathAndQuery.split("?")[0]}`;
+  try {
+    const res = await fetch(eusstApiUrl(pathAndQuery), {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new EusstHttpError(`${what}: HTTP ${res.status}`, res.status);
+    return await res.json();
+  } catch (e) {
+    throw timeoutError(e, what, timeoutMs);
+  }
+}
+
+/** A report PDF (GET, approved path only), waiting at most `timeoutMs`. */
+async function apiPdf(token: string, path: string, timeoutMs: number): Promise<ArrayBuffer> {
+  const what = `EU SST API ${path.replace(/\/\d+$/, "")}`;
+  try {
+    const res = await fetch(eusstApiUrl(path), {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
+    return await res.arrayBuffer();
+  } catch (e) {
+    throw timeoutError(e, what, timeoutMs);
+  }
 }
 
 /** The PDF of a re-entry report, by EU SST's numeric product id (ReentryEvent.downloadId). */
-export async function fetchReportPdf(token: string, downloadId: string): Promise<ArrayBuffer> {
+export async function fetchReportPdf(token: string, downloadId: string, timeoutMs = PDF_MS): Promise<ArrayBuffer> {
   if (!isDownloadId(downloadId)) throw new Error("Invalid product id");
-  const res = await fetch(eusstApiUrl(`/api/re/product/${downloadId}`), {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
-  });
-  if (!res.ok) throw new Error(`EU SST API /api/re/product: HTTP ${res.status}`);
-  return res.arrayBuffer();
+  return apiPdf(token, `/api/re/product/${downloadId}`, timeoutMs);
 }
 
 export const isDownloadId = (id: string) => /^\d{1,12}$/.test(id);
@@ -132,13 +161,13 @@ export const isDownloadId = (id: string) => /^\d{1,12}$/.test(id);
 const odataTime = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /** Downloads recent re-entry events (latest product each) plus window history for current ones. */
-export async function downloadReentryDataset(token: string, nowMs = Date.now()): Promise<EusstDataset> {
+export async function downloadReentryDataset(token: string, nowMs = Date.now(), budget?: Budget): Promise<EusstDataset> {
   const q = new URLSearchParams({
     $top: "300",
     $orderby: "updateDate desc",
     $filter: `updateDate gt ${odataTime(nowMs - EVENT_DAYS * 86400000)}`,
   });
-  const raw = await apiGet(token, `/api/re/event?${q}`);
+  const raw = await apiGet(token, `/api/re/event?${q}`, budget?.timeout(REQUEST_MS));
   if (!Array.isArray(raw)) throw new Error("EU SST API returned an unexpected event list");
   const events = raw
     .map((e) => eventFromApi(e as Record<string, unknown>))
@@ -151,6 +180,8 @@ export async function downloadReentryDataset(token: string, nowMs = Date.now()):
   const worker = async () => {
     while (next < current.length) {
       const ev = current[next++];
+      // Optional: late in the update, the events keep their latest product only.
+      if (budget && budget.elapsed() > HISTORY_BY_MS) continue;
       try {
         const hq = new URLSearchParams({
           $filter: `eventId eq '${ev.eventId.replace(/'/g, "''")}'`,
@@ -158,7 +189,7 @@ export async function downloadReentryDataset(token: string, nowMs = Date.now()):
           $orderby: "publishDate asc",
           $top: "100",
         });
-        const list = await apiGet(token, `/api/re/product?${hq}`);
+        const list = await apiGet(token, `/api/re/product?${hq}`, budget?.timeout(REQUEST_MS));
         if (Array.isArray(list)) {
           ev.history = list
             .map((p) => historyItemFromProduct(p as Record<string, unknown>))
@@ -187,14 +218,14 @@ const CONJ_HISTORY_DAYS = 10; // product history for events whose TCA is at most
  * recent events. (Collision-avoidance events, /api/ca/event, are a different
  * service that the account is not approved for: never request them.)
  */
-export async function downloadLvsl(token: string, nowMs = Date.now()): Promise<ConjunctionEvent[]> {
+export async function downloadLvsl(token: string, nowMs = Date.now(), budget?: Budget): Promise<ConjunctionEvent[]> {
   const base = "/api/ca/lvsl/event";
   const q = new URLSearchParams({
     $top: "300",
     $orderby: "updateDate desc",
     $filter: `updateDate gt ${odataTime(nowMs - CONJ_EVENT_DAYS * 86400000)}`,
   });
-  const raw = await apiGet(token, `${base}?${q}`);
+  const raw = await apiGet(token, `${base}?${q}`, budget?.timeout(REQUEST_MS));
   if (!Array.isArray(raw)) throw new Error("EU SST API returned an unexpected conjunction list");
   const events = raw
     .map((e) => conjunctionFromApi(e as Record<string, unknown>))
@@ -205,9 +236,10 @@ export async function downloadLvsl(token: string, nowMs = Date.now()): Promise<C
   const worker = async () => {
     while (next < recent.length) {
       const ev = recent[next++];
+      if (budget && budget.elapsed() > HISTORY_BY_MS) continue;
       try {
         const hq = new URLSearchParams({ $orderby: "publishDate asc", $top: "100" });
-        const list = await apiGet(token, `${base}/${encodeURIComponent(ev.eventId)}/product?${hq}`);
+        const list = await apiGet(token, `${base}/${encodeURIComponent(ev.eventId)}/product?${hq}`, budget?.timeout(REQUEST_MS));
         if (Array.isArray(list)) {
           ev.history = list
             .map((p) => conjunctionHistoryItem(p as Record<string, unknown>))
@@ -233,12 +265,12 @@ export async function downloadLvsl(token: string, nowMs = Date.now()): Promise<C
  * gives the earlier reports' PDF ids. Without the product list, each event keeps
  * its latest product only.
  */
-export async function downloadFragmentations(token: string): Promise<FragEvent[]> {
-  const raw = await apiGet(token, `/api/fg/event?${new URLSearchParams({ $top: "300" })}`);
+export async function downloadFragmentations(token: string, budget?: Budget): Promise<FragEvent[]> {
+  const raw = await apiGet(token, `/api/fg/event?${new URLSearchParams({ $top: "300" })}`, budget?.timeout(REQUEST_MS));
   if (!Array.isArray(raw)) throw new Error("EU SST API returned an unexpected fragmentation event list");
   const byEvent = new Map<string, Record<string, unknown>[]>();
   try {
-    const list = await apiGet(token, `/api/fg/product?${new URLSearchParams({ $top: "500" })}`);
+    const list = await apiGet(token, `/api/fg/product?${new URLSearchParams({ $top: "500" })}`, budget?.timeout(REQUEST_MS));
     if (Array.isArray(list)) {
       for (const p of list as Record<string, unknown>[]) {
         const id = typeof p.eventId === "string" ? p.eventId : null;
@@ -266,14 +298,9 @@ export async function storedFgPdfIds(): Promise<string[]> {
 }
 
 /** The PDF of a fragmentation report, by EU SST's numeric product id. */
-export async function fetchFgReportPdf(token: string, id: string): Promise<ArrayBuffer> {
+export async function fetchFgReportPdf(token: string, id: string, timeoutMs = PDF_MS): Promise<ArrayBuffer> {
   if (!isDownloadId(id)) throw new Error("Invalid product id");
-  const res = await fetch(eusstApiUrl(`/api/fg/product/${id}`), {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/pdf" },
-  });
-  if (!res.ok) throw new Error(`EU SST API /api/fg/product: HTTP ${res.status}`);
-  return res.arrayBuffer();
+  return apiPdf(token, `/api/fg/product/${id}`, timeoutMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -281,8 +308,7 @@ export async function fetchFgReportPdf(token: string, id: string): Promise<Array
 
 export type EusstStorage = "vercel-blob-private" | "vercel-blob-public" | "local-file" | "none";
 
-const onVercel = () => process.env.VERCEL === "1";
-const hasBlob = () => !!process.env.BLOB_READ_WRITE_TOKEN;
+const hasBlob = blobConfigured;
 
 async function datasetBlobs() {
   const { list } = await import("@vercel/blob");
@@ -452,36 +478,66 @@ export interface UpdateResult {
   dataset: EusstDataset;
   storage: EusstStorage;
   pdfsFetched: number;
+  /** Report PDFs left for the next update (no time left in this one). */
+  pdfsDeferred: number;
+  /** Time of each step since the start, for the logs: "signIn 0.8 s · reentry 3.1 s · …". */
+  timings: string;
 }
 
+/**
+ * One update, stored before Vercel's 60 s limit: the event lists first (re-entry, Large vs.
+ * Large, fragmentation: a handful of requests), then, while time is left, the optional extras
+ * (per-event histories, new report PDFs), and the dataset is saved last but always in time.
+ */
 export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<EusstDataset["trigger"]>): Promise<UpdateResult> {
-  const t0 = Date.now();
-  const token = await eusstToken(creds);
-  const dataset = await downloadReentryDataset(token);
+  const budget = new Budget(UPDATE_HARD_MS);
+  const token = await eusstToken(creds, budget.timeout(REQUEST_MS));
+  budget.lap("signIn");
+  const dataset = await downloadReentryDataset(token, Date.now(), budget);
   dataset.trigger = trigger;
+  budget.lap("reentry");
   try {
-    dataset.lvsl = await downloadLvsl(token);
+    dataset.lvsl = await downloadLvsl(token, Date.now(), budget);
   } catch (e) {
     dataset.lvslError = e instanceof Error ? e.message : String(e);
     console.warn("EU SST Large vs. Large conjunctions unavailable:", dataset.lvslError);
   }
+  budget.lap("lvsl");
+  try {
+    dataset.fg = await downloadFragmentations(token, budget);
+  } catch (e) {
+    dataset.fgError = e instanceof Error ? e.message : String(e);
+    console.warn("EU SST fragmentation events unavailable:", dataset.fgError);
+  }
+  budget.lap("fragmentations");
 
-  const have = await storedPdfIds();
+  // Report PDFs: re-entry reports of current windows, then the latest fragmentation reports.
+  let fetched = 0;
+  let deferred = 0;
+  const pdfTime = () => budget.elapsed() < PDF_BY_MS && budget.left() > 5000;
+  const have = await storedPdfIds().catch((e) => {
+    console.warn("Could not list the stored report PDFs:", e instanceof Error ? e.message : e);
+    return null;
+  });
   const wanted = dataset.events.filter(
     (e) => e.downloadId && e.productType === "report" && e.windowEndMs >= Date.now() - PDF_WINDOW_DAYS * 86400000
   );
   // Soonest windows first.
   wanted.sort((a, b) => a.windowStartMs - b.windowStartMs);
-  let fetched = 0;
   for (const e of wanted) {
+    if (!have) break;
     const id = e.downloadId!;
     if (have.has(id)) {
       e.pdf = true;
       continue;
     }
-    if (fetched >= PDFS_PER_UPDATE || Date.now() - t0 > UPDATE_BUDGET_MS) continue;
+    if (fetched >= PDFS_PER_UPDATE) continue;
+    if (!pdfTime()) {
+      deferred++;
+      continue;
+    }
     try {
-      const bytes = await fetchReportPdf(token, id);
+      const bytes = await fetchReportPdf(token, id, budget.timeout(PDF_MS));
       if (await storePdf(id, bytes)) {
         e.pdf = true;
         have.add(id);
@@ -491,13 +547,7 @@ export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<Eu
       console.warn(`EU SST PDF ${id} unavailable:`, err instanceof Error ? err.message : err);
     }
   }
-  // Fragmentation events, and the latest report of recently updated ones (older reports on request).
-  try {
-    dataset.fg = await downloadFragmentations(token);
-  } catch (e) {
-    dataset.fgError = e instanceof Error ? e.message : String(e);
-    console.warn("EU SST fragmentation events unavailable:", dataset.fgError);
-  }
+  budget.lap("reentryPdfs");
   if (dataset.fg) {
     try {
       const haveFg = new Set(await storedFgPdfIds());
@@ -507,9 +557,13 @@ export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<Eu
         .sort((a, b) => (b.publishMs ?? 0) - (a.publishMs ?? 0));
       let fgFetched = 0;
       for (const p of recent) {
-        if (fgFetched >= FG_PDFS_PER_UPDATE || Date.now() - t0 > UPDATE_BUDGET_MS) break;
+        if (fgFetched >= FG_PDFS_PER_UPDATE) break;
+        if (!pdfTime()) {
+          deferred++;
+          continue;
+        }
         try {
-          const bytes = await fetchFgReportPdf(token, p.id);
+          const bytes = await fetchFgReportPdf(token, p.id, budget.timeout(PDF_MS));
           await fgPdfFolder.put(`${p.id}.pdf`, Buffer.from(bytes), "application/pdf");
           fgFetched++;
           fetched++;
@@ -521,7 +575,13 @@ export async function runUpdate(creds: EusstCredentials, trigger: NonNullable<Eu
       console.warn("Could not store fragmentation PDFs:", e instanceof Error ? e.message : e);
     }
   }
+  budget.lap("fragmentationPdfs");
   const storage = await saveDataset(dataset);
-  await prunePdfs(new Set(dataset.events.filter((e) => e.pdf && e.downloadId).map((e) => e.downloadId!)));
-  return { dataset, storage, pdfsFetched: fetched };
+  budget.lap("saved");
+  // Stored: a failure from here on does not lose the update.
+  await prunePdfs(new Set(dataset.events.filter((e) => e.pdf && e.downloadId).map((e) => e.downloadId!))).catch((e) =>
+    console.warn("Could not prune old report PDFs:", e instanceof Error ? e.message : e)
+  );
+  budget.lap("done");
+  return { dataset, storage, pdfsFetched: fetched, pdfsDeferred: deferred, timings: budget.summary() };
 }

@@ -366,6 +366,38 @@ npm run start          # http://localhost:3000
 harmless locally; Vercel handles the standalone output itself. Download the catalogue
 before `npm run build`: `next start` only serves files that were in `public/` at build time.
 
+## Deploying on Vercel
+
+The site runs on Vercel's Hobby plan. Every download made on the live site (catalogue, EU
+SST update, fragmentation reports and histories) is stored in **Vercel Blob**; the function
+that does it has nowhere else to write. Checklist:
+
+1. **Blob store.** Project → *Storage* → create or connect a Blob store, for the
+   *Production* environment (and *Preview* if previews should store too). Connecting adds
+   `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` to the project's environment variables.
+2. **EU SST.** Project → *Settings* → *Environment Variables*: `EUSST_CLIENT_ID` (and
+   `EUSST_CLIENT_SECRET` if the client has one) for *Production*.
+3. **Redeploy** after any change to the store or the variables (*Deployments* → latest →
+   *Redeploy*): a deployment keeps the variables it was built with.
+4. **Check.** Run an update on the site, then *Storage* → the Blob store → *Browser*:
+   `eusst/private/reentry-<time>.json` (or `eusst/public/…`) is the dataset, with the
+   fragmentation events in its `fg` list; `eusst-fg-pdf/` holds the fragmentation reports
+   and `frag/` the Space-Track histories. *Logs* (filter on `/api/eusst-update` or
+   `/api/frag-history`) shows one line per download: where it was stored, the counts, and
+   how long each step took. No account details are logged.
+
+**Time limit.** A function on Hobby stops after 60 s (`maxDuration` in each route); what it
+had not stored by then is lost, and the browser shows that the server was stopped. The EU
+SST update therefore downloads the event lists first and saves by about 50 s: per-event
+histories and report PDFs are skipped when time runs short and fetched by the next update.
+The Space-Track history download skips the later snapshots when time runs short (download
+again later for them). With *Fluid compute* (Project → *Settings* → *Functions*) the limit
+can be raised, but the routes do not need it.
+
+**Size limit.** A function's request and answer are limited to 4.5 MB. Report PDFs are
+stored by the server straight from EU SST, but they are also served through a function
+(behind the site password): a report larger than 4.5 MB could not be opened on the site.
+
 ## Environment variables
 
 All variables are optional. Put them in `.env.local` locally and in the project
@@ -375,10 +407,10 @@ settings on Vercel.
 | --- | --- |
 | `NEXT_PUBLIC_TILES_URL` | Prefix of an XYZ tile server, e.g. `https://{s}.tile.openstreetmap.org/`. Enables the *Street map* base map |
 | `NEXT_PUBLIC_CESIUM_TOKEN` | Cesium ion token. Enables the *Satellite* base map, which is then the default. Without a token, or if ion fails to load, the viewer uses Natural Earth |
-| `BLOB_READ_WRITE_TOKEN` | Vercel Blob, where downloads from the Data tab are stored (see *Where the live site gets its catalogue*). Vercel sets it when a Blob store is connected to the project |
+| `BLOB_READ_WRITE_TOKEN` or `BLOB_STORE_ID` | Vercel Blob, where everything downloaded on the live site is stored (catalogue, EU SST data, reports, fragmentation histories). Vercel sets one of them when a Blob store is connected to the project: older connections set the token, newer ones only the store id (the functions then sign in with the deployment's OIDC token). Without either, nothing downloaded on Vercel is kept (see *Deploying on Vercel*) |
 | `SITE_PASSWORD` | Turns on the site-wide password (see *Password protection*) |
 | `SITE_SESSION_SECRET` | Optional extra secret mixed into the session signature. Use a long random string |
-| `APP_UPDATE_TOKEN` | If set, `/api/update-tle` and `/api/eusst-update` require this value in the *Update token* field (`x-update-token` header) |
+| `APP_UPDATE_TOKEN` | If set, every download (`/api/update-tle`, `/api/eusst-update`, `/api/frag-history`, `/api/frag-report`) requires this value in the *Update token* field (`x-update-token` header) |
 | `EUSST_CLIENT_ID` | EU SST API client id. Required for EU SST updates |
 | `EUSST_CLIENT_SECRET` | EU SST API client secret, if the client has one |
 | `EUSST_USERNAME`, `EUSST_PASSWORD` | Optional EU SST account on the server, used only by the scheduled refresh (with `CRON_SECRET`). Use a dedicated service account, not a personal one. Locally they can be left out |

@@ -10,6 +10,7 @@ import {
   riskLabel,
   riskTone,
 } from "@/lib/eusst";
+import { apiMessage, readApiJson } from "@/lib/apiJson";
 import { fmtDuration, fmtInt, fmtUtc } from "@/lib/format";
 import { deltaAt, rampCss } from "@/lib/reentry/corridor";
 import {
@@ -33,6 +34,8 @@ export interface EusstState {
   dataset: EusstDataset | null;
   storage: string | null;
   clientConfigured: boolean;
+  /** False when the server has nowhere to keep an update (on Vercel without a Blob store). */
+  storageConfigured: boolean;
   minUpdateMinutes: number;
   nextUpdateMs: number | null;
   scheduledRefresh: boolean;
@@ -384,10 +387,10 @@ export function EusstDataStatus({
         headers: { "Content-Type": "application/json", ...(token ? { "x-update-token": token } : {}) },
         body: JSON.stringify(body),
       });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error ? `${result.message}: ${result.error}` : result.message);
+      const result = await readApiJson(res);
+      if (!res.ok) throw new Error(apiMessage(result, "Update failed"));
       setPassword("");
-      setStatus({ ok: result.storage !== "none", text: result.message });
+      setStatus({ ok: result.storage !== "none", text: apiMessage(result, "Updated.") });
     } catch (err) {
       setStatus({ ok: false, text: err instanceof Error ? err.message : "Update failed" });
     } finally {
@@ -418,6 +421,11 @@ export function EusstDataStatus({
       {open && (
         <div className="data-status__form">
           {!state.clientConfigured && <Note tone="warn">EUSST_CLIENT_ID is not set on the server: EU SST updates are unavailable.</Note>}
+          {!state.storageConfigured && (
+            <Note tone="warn">
+              This server has no Vercel Blob store connected, so an update could not be kept: connect one to the project (Vercel: Storage) and redeploy.
+            </Note>
+          )}
           {waitUntil && (
             <p className="small ui-muted">
               Updates are limited to one every {state.minUpdateMinutes} min, whoever asks: the next one is possible at {fmtUtc(waitUntil, false).slice(11)}.

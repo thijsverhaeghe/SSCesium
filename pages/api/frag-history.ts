@@ -4,6 +4,7 @@ import { loadDataset } from "@/lib/eusstServer";
 import { MIN_GAP_MS, downloadHistory, lastDownloadMs, loadHistory, redownloadCheck, storedHistoryIndex } from "@/lib/fragHistoryServer";
 import { fmtInt } from "@/lib/format";
 import { isFragEventId } from "@/lib/fragmentation";
+import { NO_STORAGE_MESSAGE, storageAvailable } from "@/lib/privateStore";
 
 // Downloads the orbital data of one fragmentation event's objects at the time
 // of the event from Space-Track and stores it for everyone (see
@@ -28,6 +29,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!isFragEventId(eventId)) return res.status(400).json({ message: "Invalid event id" });
   if (!username || !password) return res.status(400).json({ message: "Your Space-Track username and password are required" });
+  if (!storageAvailable()) return res.status(503).json({ message: NO_STORAGE_MESSAGE, storage: "none" });
 
   try {
     const { dataset } = await loadDataset();
@@ -44,13 +46,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       return res.status(429).json({ message: "Another event's data was downloaded a moment ago. To respect Space-Track's rate limits, try again in half a minute." });
     }
 
-    const { history, storage, queries, skipped } = await downloadHistory(ev, { username, password }, nowMs);
+    const { history, storage, queries, skipped, timings } = await downloadHistory(ev, { username, password }, nowMs);
     const withSets = history.objects.filter((o) => o.before || o.after || o.snaps).length;
+    // One line per download in the function logs (Vercel: Logs), without any account details.
+    console.log(`frag-history ${eventId}: storage ${storage}; ${history.catalogued} pieces, ${withSets} with sets; ${queries} queries; skipped ${skipped.join(", ") || "none"}; ${timings}`);
+    if (storage === "none") {
+      return res.status(500).json({
+        message:
+          "Downloaded from Space-Track, but this server has no storage, so nothing was kept: connect a Vercel Blob store to the project (Storage tab) and redeploy.",
+        storage,
+      });
+    }
     return res.status(200).json({
-      message:
-        storage === "none"
-          ? "Downloaded, but no persistent storage is configured (set up Vercel Blob)."
-          : `Stored: ${fmtInt(history.catalogued)} catalogued pieces of ${history.launches.join(", ")}, ${fmtInt(withSets)} with element sets around the event (${queries} Space-Track queries)${
+      message: `Stored: ${fmtInt(history.catalogued)} catalogued pieces of ${history.launches.join(", ")}, ${fmtInt(withSets)} with element sets around the event (${queries} Space-Track queries)${
               skipped.length ? `; ${skipped.length} later snapshot${skipped.length > 1 ? "s" : ""} skipped for time, download again tomorrow for ${skipped.length > 1 ? "them" : "it"}` : ""
             }.`,
       storage,

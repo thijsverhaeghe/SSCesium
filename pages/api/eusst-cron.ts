@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { nextUpdateAllowedMs, runUpdate, serverCredentials } from "@/lib/eusstServer";
+import { NO_STORAGE_MESSAGE, storageAvailable } from "@/lib/privateStore";
 
 // Scheduled EU SST refresh (Vercel Cron, see vercel.json). Vercel calls it with
 // "Authorization: Bearer <CRON_SECRET>". It runs only when CRON_SECRET and a
@@ -15,10 +16,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (!secret || req.headers.authorization !== `Bearer ${secret}`) return res.status(401).json({ message: "Unauthorized" });
   const creds = serverCredentials();
   if (!creds) return res.status(200).json({ skipped: "No EU SST account is configured on the server" });
+  if (!storageAvailable()) return res.status(200).json({ skipped: NO_STORAGE_MESSAGE });
   try {
     if ((await nextUpdateAllowedMs()) !== null) return res.status(200).json({ skipped: "Updated recently" });
-    const { dataset, storage, pdfsFetched } = await runUpdate(creds, "scheduled");
-    return res.status(200).json({ updated: dataset.events.length, storage, pdfsFetched, generated: dataset.generated });
+    const { dataset, storage, pdfsFetched, timings } = await runUpdate(creds, "scheduled");
+    console.log(`eusst-cron: storage ${storage}; ${dataset.events.length} re-entry, ${dataset.fg?.length ?? "no"} fragmentation events; ${timings}`);
+    return res.status(200).json({ updated: dataset.events.length, fragmentations: dataset.fg?.length ?? null, storage, pdfsFetched, generated: dataset.generated });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("eusst-cron failed:", message);

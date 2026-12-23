@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { isAuthorized } from "@/lib/siteAuth";
 import { Located, bundledGeneratedMs, newestBlobCatalog } from "@/lib/catalogStore";
+import { blobConfigured } from "@/lib/privateStore";
 
 // Tells the client where to download the catalogue from. The files are large,
 // so they are never proxied through this function. Sources (lib/catalogStore.ts):
@@ -14,7 +15,7 @@ const STATIC_FILES = ["new_tle.txt", "tle_04_13_2024.txt"];
 const STATIC_META = "new_tle_meta.json";
 
 async function fromBlob(): Promise<Located | null> {
-  if (!process.env.VERCEL || !process.env.BLOB_READ_WRITE_TOKEN) return null;
+  if (!process.env.VERCEL || !blobConfigured()) return null;
   try {
     const { list } = await import("@vercel/blob");
     const blobs: { pathname: string; url: string; uploadedAt: Date }[] = [];
