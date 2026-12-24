@@ -2923,3 +2923,16 @@ button.ric__legend-item {
   gap: 8px;
   align-items: center;
 }
+
+/* Santa tab (seasonal) */
+.santa-status {
+  margin: 0 0 8px;
+  line-height: 1.45;
+}
+.ui-stats.santa-stats {
+  grid-template-columns: repeat(2, 1fr);
+  margin-bottom: 10px;
+}
+.santa-row {
+  margin: 4px 0 8px;
+}

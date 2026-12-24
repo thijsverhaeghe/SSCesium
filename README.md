@@ -136,6 +136,17 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
   whether one of them saw a satellite shortly before each warning. Lines of sight join each
   site or sensor to the satellites in view. An indicative planning aid from open sources, not
   an official SATRAN product. See *SATRAN*.
+- **Santa (seasonal, just for fun).** Shown from 24 December to 15 January (Brussels dates),
+  every year. Santa's sleigh on Christmas Eve on a route of our own: about 1,250 towns,
+  cities and Antarctic stations (Natural Earth populated places, public domain), each visited
+  in the hour after its local midnight, zone by zone from UTC+14 to UTC−11. *Live* shows him
+  where he is now, *Replay the night* plays the night at 60×, 300× or 1,000×, *Over Belgium*
+  jumps to just before Brussels, and *Follow Santa* keeps the camera on the sleigh. The panel
+  gives his position, speed (Mach, compared with the ISS and escape speed), presents
+  delivered and a few figures for space surveillance (the orbit his speed would give him, the
+  relativistic lag of his watch, his closest approach to the ISS). Not NORAD's data (NORAD
+  Tracks Santa publishes none); the panel links to the official tracker. The route model, its
+  data and the drawings load only when the tab is opened. See *Santa's route*.
 
 The plots sit in a dock at the bottom right that can be resized from its top-left corner
 (the size is remembered) or closed; they are not part of recorded movies.
@@ -610,6 +621,9 @@ lib/satran.ts             SATRAN model: payload kinds, filters, access geometry,
                           sensors' passes and the pass before each warning, satellite settings, rings, CSV, calendar
 lib/satranArea.ts         SATRAN country sites: simplified borders, nearest and farthest distances
 lib/satranScan.ts         SATRAN scan front end (satran.worker.ts: SGP4, access windows and our sensors' models per worker)
+lib/santa.ts              Santa tab: route model (stops after local midnight), his state at any time, the panel's figures
+lib/santaSeason.ts        Santa tab: when it shows (24 December to 15 January), legend colours
+lib/santaSprite.ts        Santa tab: the sleigh, present and North Pole drawings (SVG)
 lib/spaceTrack.ts         Space-Track sign-in and queries (server only)
 lib/privateStore.ts       private Blob folder (local data/ fallback) for stored files
 vercel.json               Vercel Cron schedule for the EU SST refresh
@@ -621,7 +635,7 @@ Components/ScenarioBar.tsx, TimeBar.tsx, RecordDialog.tsx, CaptureGuide.tsx, Pro
 Components/PlotDock.tsx   resizable dock for the plots; RicPlot.tsx (relative motion), WaterfallPlot.tsx (GEO),
                           GabbardPlot.tsx and FragCloudPlot.tsx (fragmentations)
 Components/DataSources.tsx  data-source indicator (bottom left)
-Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO, Fragmentations, SATRAN), the
+Components/panels/*       scenario tabs (Sensor, Country, Re-entries, Conjunctions, GEO, Fragmentations, SATRAN, Santa), the
                           object picker, and Objects, Display, Data
 lib/engine.ts             Cesium scene: points, FOR, orbits, ellipsoids, picking, render loop,
                           scenario overlays, background scans, frame capture, 3D/2D view
@@ -630,12 +644,14 @@ lib/sensorReach.ts        sensor-reach scan (could see / could detect over a win
 Components/ReachBar.tsx   bottom bar of the sensor-reach view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
 lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding), GEO (ring, waterfall) and
-                          fragmentation (roles, breakup point, osculating elements) and SATRAN (sites and borders, in view, coverage rings, pass strips) overlays
+                          fragmentation (roles, breakup point, osculating elements), SATRAN (sites and borders, in view, coverage rings,
+                          pass strips) and Santa (sleigh, route, presents, sparkles) overlays
 lib/conjunction.ts        closest-approach search and RIC decomposition (SGP4, f64)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
 lib/geo/*                 country borders (point-in-country) and geodesy
 scripts/build_countries.py  builds public/geo/countries.json from Natural Earth
+scripts/build_santa_stops.py  builds public/santa/stops.json (the Santa tab's places) from Natural Earth
 lib/propagator.ts         GPU/CPU SGP4 front end (cpuPool.ts + sgp4.worker.ts for the CPU path)
 lib/sensor.ts             detection simulation (FOR, range, lighting, photometry, OD bookkeeping)
 lib/photometry.ts         diffuse-sphere magnitude and telescope limiting magnitude
@@ -688,6 +704,21 @@ keep it fast:
 (public domain), simplified and delta-encoded, with ISO codes and EU SST-style sub-areas
 (Azores PT-20, Madeira PT-30, Canary Islands ES-CN, French overseas regions, Svalbard, …).
 Rebuild it with `python3 scripts/build_countries.py <folder with the two GeoJSON files> public/geo/countries.json`.
+
+## Santa's route
+
+`public/santa/stops.json` holds the 1:50m Natural Earth populated places (public domain):
+name, country, position, time zone and population. A few time zones in that file are wrong
+(Asunción and San Salvador as Asia/Manila, Colombo as America/Sao_Paulo); the build script
+corrects those it knows and drops any zone more than 3.5 hours from the place's solar time.
+A place without a zone takes that of the nearest place of the same country; Antarctic
+stations use the solar zone of their longitude. The browser works out each zone's offset for
+the night, so summer time in the south is right. Within a zone Santa snakes through bands of
+latitude from the end nearer to him; between stops he follows the great circle, at rest at
+each end and twice his mean speed halfway, so the speeds, accelerations and the relativistic
+lag follow from the route. The presents assume one 1 kg present for each of the world's 2.4
+billion children, shared out by population. Rebuild the file with
+`python3 -I scripts/build_santa_stops.py <ne_50m_populated_places.geojson> public/santa/stops.json`.
 
 ## Resources
 

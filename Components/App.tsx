@@ -3,7 +3,7 @@
 import React from "react";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { apiMessage, readApiJson } from "@/lib/apiJson";
-import { DEG, sunElevationAt } from "@/lib/astro";
+import { DEG, gmst, sunElevationAt } from "@/lib/astro";
 import { Catalog, REGIMES, countCountries, subsetCatalog } from "@/lib/catalog";
 import { baseColor, unpack } from "@/lib/colors";
 import {
@@ -109,6 +109,9 @@ import {
   periodRampCss,
 } from "@/lib/scenarios/fragmentationOverlay";
 import { SCENARIOS, ScenarioId } from "@/lib/scenarios/types";
+import type { SantaOverlay } from "@/lib/scenarios/santaOverlay";
+import type { SantaApproach, SantaRoute } from "@/lib/santa";
+import { SANTA_AHEAD_HEX, SANTA_GIFT_HEX, SANTA_PAST_HEX } from "@/lib/santaSeason";
 import {
   FragHistory,
   FragSnapshotId,
@@ -149,6 +152,11 @@ import { ObjectsPanel } from "./panels/ObjectsPanel";
 import { DEFAULT_REENTRY_FILTERS, EusstState, ReentryFilters, ReentryPanel, eusstAgeTone, keepEvent } from "./panels/ReentryPanel";
 import { SensorPanel } from "./panels/SensorPanel";
 import { SatranDataState, SatranFreshH, SatranMode, SatranPanel, SatranSpanH } from "./panels/SatranPanel";
+import dynamic from "next/dynamic";
+import type { SantaPanelProps } from "./panels/SantaPanel";
+
+// The Santa tab (seasonal) is loaded only when it is opened.
+const SantaPanel = dynamic<SantaPanelProps>(() => import("./panels/SantaPanel"), { ssr: false });
 
 type Tab = "scenario" | "objects" | "display" | "data";
 const STALE_MS = 14 * 86400000;
@@ -355,6 +363,7 @@ export default function App() {
     geo: "selected",
     fragmentation: "scenario",
     satran: "scenario",
+    santa: "none",
   });
   const orbitMode = orbitModes[scenario];
   const setOrbitMode = React.useCallback((m: OrbitMode) => setOrbitModes((prev) => ({ ...prev, [scenario]: m })), [scenario]);
@@ -755,6 +764,7 @@ export default function App() {
   // ---- Scenario --------------------------------------------------------------
   const changeScenario = (id: ScenarioId) => {
     if (id === scenario) return;
+    if (scenario === "santa") restoreSantaClock();
     if (reachOn) closeReach();
     // The GEO tab filters the catalogue to the GEO regime while it is open.
     if (scenario === "geo" && savedRegimes.current) {
@@ -1091,6 +1101,149 @@ export default function App() {
   React.useEffect(() => geoOv?.setSettings(geoSettings), [geoOv, geoSettings]);
   React.useEffect(() => geoOv?.setInterest(geoInterest), [geoOv, geoInterest]);
   React.useEffect(() => geoOv?.setLonRange(geoLon), [geoOv, geoLon]);
+
+  // ---- Santa (seasonal, just for fun) ------------------------------------------------
+  // The route model and the overlay are loaded only when the tab is opened. The tab sets
+  // the clock (live, or a replay of the night); leaving it puts the clock back as it
+  // would have been.
+  const [santaRoute, setSantaRoute] = React.useState<SantaRoute | null>(null);
+  const [santaError, setSantaError] = React.useState<string | null>(null);
+  const [santaOv, setSantaOv] = React.useState<SantaOverlay | null>(null);
+  const [santaFollow, setSantaFollow] = React.useState(false);
+  const [santaSats, setSantaSats] = React.useState(false);
+  const [santaAhead, setSantaAhead] = React.useState(true);
+  const [santaIss, setSantaIss] = React.useState<SantaApproach | null | undefined>(undefined);
+  const santaLib = React.useRef<typeof import("@/lib/santa") | null>(null);
+  const santaClock = React.useRef<{ simMs: number; wall: number; multiplier: number; playing: boolean; range: [number, number] | null } | null>(null);
+
+  React.useEffect(() => {
+    if (scenario !== "santa" || santaRoute || santaError) return;
+    let off = false;
+    Promise.all([
+      import("@/lib/santa"),
+      fetch("/santa/stops.json").then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      }),
+    ])
+      .then(([lib, file]) => {
+        if (off) return;
+        santaLib.current = lib;
+        setSantaRoute(lib.buildRoute(file, lib.seasonYear(Date.now())));
+      })
+      .catch((e) => {
+        if (!off) setSantaError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      off = true;
+    };
+  }, [scenario, santaRoute, santaError]);
+
+  const santaLive = React.useCallback(() => {
+    if (!engine) return;
+    engine.setTime(Date.now());
+    engine.setMultiplier(1);
+    engine.setPlaying(true);
+  }, [engine]);
+  const santaReplay = React.useCallback(
+    (m: number) => {
+      if (!engine || !santaRoute) return;
+      engine.setTime(santaRoute.departMs - 2 * 60e3);
+      engine.setMultiplier(m);
+      engine.setPlaying(true);
+      santaOv?.flyToSanta(santaRoute.departMs + 20 * 60e3, true);
+    },
+    [engine, santaRoute, santaOv]
+  );
+  const santaBelgium = React.useCallback(() => {
+    const s = santaRoute?.stops.find((x) => x.country === "Belgium");
+    if (!engine || !s) return;
+    engine.setTime(s.arriveMs - 3 * 60e3);
+    engine.setMultiplier(10);
+    engine.setPlaying(true);
+    santaOv?.flyTo(s.latDeg, s.lonDeg);
+  }, [engine, santaRoute, santaOv]);
+  const restoreSantaClock = () => {
+    const c = santaClock.current;
+    santaClock.current = null;
+    if (!c || !engine) return;
+    engine.setTime(c.playing ? c.simMs + (performance.now() - c.wall) * c.multiplier : c.simMs);
+    engine.setMultiplier(c.multiplier);
+    engine.setPlaying(c.playing);
+    if (c.range) setRange(c.range);
+  };
+
+  // Opening the tab: live while the night is still to come or under way, else a replay.
+  React.useEffect(() => {
+    if (scenario !== "santa" || !engine || !santaRoute || santaClock.current) return;
+    const clock = engine.viewer.clock;
+    santaClock.current = { simMs: engine.simMs(), wall: performance.now(), multiplier: clock.multiplier, playing: clock.shouldAnimate, range };
+    if (Date.now() < santaRoute.landMs) santaLive();
+    else santaReplay(300);
+    fitTo(santaRoute.departMs, santaRoute.landMs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenario, engine, santaRoute]);
+
+  React.useEffect(() => {
+    if (!engine || !catalog || scenario !== "santa" || !santaRoute) return;
+    let ov: SantaOverlay | null = null;
+    let off = false;
+    import("@/lib/scenarios/santaOverlay")
+      .then(({ SantaOverlay: Overlay }) => {
+        if (off) return;
+        ov = new Overlay(engine, santaRoute);
+        engine.setOverlay(ov);
+        setSantaOv(ov);
+        ov.flyToSanta(undefined, engine.simMs() < santaRoute.departMs + 3600e3);
+      })
+      .catch((e) => {
+        if (!off) setSantaError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      off = true;
+      if (ov) {
+        if (engine.currentOverlay === ov) engine.setOverlay(null);
+        else ov.destroy();
+      }
+      setSantaOv(null);
+      setSantaFollow(false);
+    };
+  }, [engine, catalog, scenario, santaRoute]);
+  React.useEffect(() => santaOv?.setShowSatellites(santaSats), [santaOv, santaSats]);
+  React.useEffect(() => santaOv?.setShowAhead(santaAhead), [santaOv, santaAhead]);
+  React.useEffect(() => santaOv?.setFollow(santaFollow), [santaOv, santaFollow]);
+
+  // Santa's closest approach to the ISS (SGP4, from the loaded catalogue).
+  React.useEffect(() => {
+    if (scenario !== "santa" || !engine || !catalog || !santaRoute || santaIss !== undefined) return;
+    const lib = santaLib.current;
+    const prop = engine.propagator;
+    if (!lib || !prop) return;
+    const i = engine.catalogObjects.findIndex((o) => o.norad === 25544);
+    if (i < 0) {
+      setSantaIss(null);
+      return;
+    }
+    const id = window.setTimeout(() => {
+      const sample = (t0: number, step: number, n: number) => {
+        const teme = prop.samplePath(i, t0, step, n);
+        const out = new Float64Array(n * 3);
+        for (let k = 0; k < n; k++) {
+          const th = gmst(t0 + k * step);
+          const c = Math.cos(th);
+          const sn = Math.sin(th);
+          const x = teme[k * 3];
+          const y = teme[k * 3 + 1];
+          out[k * 3] = c * x + sn * y;
+          out[k * 3 + 1] = -sn * x + c * y;
+          out[k * 3 + 2] = teme[k * 3 + 2];
+        }
+        return out;
+      };
+      setSantaIss(lib.closestApproach(santaRoute, sample));
+    }, 100);
+    return () => window.clearTimeout(id);
+  }, [scenario, engine, catalog, santaRoute, santaIss]);
 
   // ---- SATRAN ----------------------------------------------------------------------
   // Sites and settings are kept in this browser (local storage), never sent anywhere.
@@ -1735,8 +1888,9 @@ export default function App() {
       return Math.abs(t - E) < 7 * 86400e3 ? fitTo(Math.min(t, E - HOUR), Math.max(t, E + 12 * HOUR)) : setRange([t - 6 * HOUR, t + 6 * HOUR]);
     }
     if (scenario === "sensor" && snap?.sensor.startedMs) return fitTo(snap.sensor.startedMs, Math.max(t, snap.sensor.startedMs + HOUR));
+    if (scenario === "santa" && santaRoute) return fitTo(santaRoute.departMs, santaRoute.landMs);
     setRange([t - 3 * HOUR, t + 3 * HOUR]);
-  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor, fragEvent, satranRun]);
+  }, [engine, scenario, shownEvents, selectedMatch, scanResult, snap?.sensor.startedMs, fitTo, conjSetup.window, geoFor, fragEvent, satranRun, santaRoute]);
 
   const focusEvent = (e: ReentryEvent) => {
     if (!engine) return;
@@ -2112,6 +2266,13 @@ export default function App() {
 
   // ---- Legend and capture caption -----------------------------------------------
   const scenarioLegend = React.useMemo<LegendEntry[] | null>(() => {
+    if (scenario === "santa") {
+      return [
+        { color: SANTA_PAST_HEX, label: "Santa's route so far" },
+        { color: SANTA_AHEAD_HEX, label: "Still to come (dashed)" },
+        { color: SANTA_GIFT_HEX, label: "Presents delivered" },
+      ];
+    }
     if (scenario === "satran") {
       const out: LegendEntry[] = satranFilter.kinds.map((k) => ({
         color: KIND_HEX[k],
@@ -2203,6 +2364,9 @@ export default function App() {
         { color: "#ffe066", label: "Detectable now" },
         { color: "#3ddc84", label: "Observed" },
       ];
+    } else if (scenario === "santa") {
+      title = `Santa's flight · Christmas Eve ${santaRoute?.year ?? ""}`;
+      subtitle = "Just for fun: a route of our own (Natural Earth towns and cities, each after its local midnight), not NORAD's data";
     } else if (scenario === "satran") {
       const names = satranTrack ? satranSensorMarks.map((x) => x.name) : satranSites.filter((x) => x.enabled).map((x) => x.name);
       title = `SATRAN${satranTrack ? " · our sensors" : ""}${names.length ? ` · ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3}` : ""}` : ""}`;
@@ -2411,6 +2575,15 @@ export default function App() {
       tone: !eusst.dataset ? "bad" : eusstTone,
     });
   }
+  if (scenario === "santa") {
+    dataSources.push({
+      key: "santa",
+      label: "Santa's route",
+      value: "A model of our own: Natural Earth populated places (public domain), each visited after its local midnight. Not NORAD's data.",
+      short: "Santa model",
+      timeMs: null,
+    });
+  }
   if (scenario === "satran") {
     const l = satranData.list;
     dataSources.push({
@@ -2462,6 +2635,7 @@ export default function App() {
     else if (scenario === "geo") geoOv?.flyToLonRange(geoLon, flat);
     else if (scenario === "fragmentation" && fragAtEvent && fragOv?.breakup) fragOv.flyToBreakup(flat);
     else if (scenario === "satran" && satranMarks.length) satranOv?.flyToSites(flat);
+    else if (scenario === "santa" && santaOv) santaOv.flyToSanta();
     else engine.flyHome();
   };
 
@@ -2478,7 +2652,9 @@ export default function App() {
               ? { icon: "target" as const, title: "View the breakup point", onClick: () => fragOv?.flyToBreakup(flat), disabled: !fragAtEvent || !fragOv?.breakup }
               : scenario === "satran"
                 ? { icon: "target" as const, title: satranTrack ? "View our sensors" : "View the SATRAN sites", onClick: () => satranOv?.flyToSites(flat), disabled: !satranMarks.length }
-                : { icon: "telescope" as const, title: `Sensor view (${sensorCfg.site.name})`, onClick: () => engine?.flyToSensor() };
+                : scenario === "santa"
+                  ? { icon: "target" as const, title: "Fly to Santa", onClick: () => santaOv?.flyToSanta(), disabled: !santaOv }
+                  : { icon: "telescope" as const, title: `Sensor view (${sensorCfg.site.name})`, onClick: () => engine?.flyToSensor() };
 
   return (
     <div className={`app${movieOpen ? " app--framing" : ""}${plotShown ? " app--plot" : ""}`}>
@@ -2718,6 +2894,28 @@ export default function App() {
                       onOverrides={setSatranOverrides}
                       gcatSats={satranGcat}
                       selectedIndex={selected}
+                    />
+                  )}
+                  {tab === "scenario" && scenario === "santa" && (
+                    <SantaPanel
+                      route={santaRoute}
+                      error={santaError}
+                      simMs={snap?.simMs ?? Date.now()}
+                      playing={snap?.playing ?? false}
+                      multiplier={snap?.multiplier ?? 1}
+                      overhead={santaOv ? santaOv.overhead : null}
+                      iss={santaIss}
+                      follow={santaFollow}
+                      onFollow={setSantaFollow}
+                      showSats={santaSats}
+                      onShowSats={setSantaSats}
+                      showAhead={santaAhead}
+                      onShowAhead={setSantaAhead}
+                      onLive={santaLive}
+                      onReplay={santaReplay}
+                      onSpeed={(m) => engine?.setMultiplier(m)}
+                      onBelgium={santaBelgium}
+                      onFly={() => santaOv?.flyToSanta()}
                     />
                   )}
                   {tab === "scenario" && scenario === "reentry" && (

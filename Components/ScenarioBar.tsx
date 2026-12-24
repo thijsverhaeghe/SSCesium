@@ -1,5 +1,6 @@
 import React from "react";
 import { SCENARIOS, ScenarioId } from "@/lib/scenarios/types";
+import { santaSeason } from "@/lib/santaSeason";
 
 const ICONS: Record<ScenarioId, React.ReactNode> = {
   // Globe
@@ -52,6 +53,14 @@ const ICONS: Record<ScenarioId, React.ReactNode> = {
       <circle cx="12" cy="12" r="2.8" />
     </svg>
   ),
+  // Santa's hat
+  santa: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4.5 17.5c.8-6.2 4.2-10.8 8.8-11.4 3.2-.4 5.6 1.8 6.4 5.4l.5 2" />
+      <circle cx="20.4" cy="16" r="1.9" />
+      <rect x="3" y="17.5" width="14.5" height="3.2" rx="1.6" />
+    </svg>
+  ),
   // Ring around the Earth with a satellite
   geo: (
     <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -75,7 +84,7 @@ export function ScenarioBar({
   return (
     <div className="scenario-bar">
       <nav className="scenario-bar__pill glass" role="tablist" aria-label="Scenario">
-        {SCENARIOS.map((s) => (
+        {SCENARIOS.filter((s) => s.id !== "santa" || value === "santa" || santaSeason(Date.now())).map((s) => (
           <button
             key={s.id}
             type="button"

@@ -2,7 +2,7 @@
 // mode, base map, …), filters and the catalogue are shared by all scenarios;
 // each scenario adds its own overlay and settings on top.
 
-export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo" | "fragmentation" | "satran";
+export type ScenarioId = "catalogue" | "sensor" | "country" | "reentry" | "conjunction" | "geo" | "fragmentation" | "satran" | "santa";
 
 export const SCENARIOS: { id: ScenarioId; label: string; short: string; description: string }[] = [
   { id: "catalogue", label: "Catalogue", short: "Catalogue", description: "All objects, with filters" },
@@ -17,6 +17,13 @@ export const SCENARIOS: { id: ScenarioId; label: string; short: string; descript
     label: "SATRAN",
     short: "SATRAN",
     description: "Satellite reconnaissance advance notice: when imaging, radar and SIGINT satellites can observe your sites (indicative, open sources)",
+  },
+  // Seasonal: shown from 24 December to 15 January only (lib/santaSeason.ts).
+  {
+    id: "santa",
+    label: "Santa's flight",
+    short: "Santa",
+    description: "Just for fun: Santa's sleigh on Christmas Eve, on a route of our own (shown from 24 December to 15 January)",
   },
 ];
 
