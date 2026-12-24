@@ -1,16 +1,23 @@
 // Runs a SATRAN scan in Web Workers (lib/satran.worker.ts): the selected
 // satellites are split between a few workers, each propagating its share over
-// the whole span; only the windows come back. Everything stays in the browser.
+// the whole span; only the windows (their satellites over our sites) and the passes
+// (through our sensors' models) come back. Everything stays in the browser.
 
 import type { SpaceObject } from "./catalog";
-import { SATRAN_KINDS, SatranModel, SatranResult, SatranSat, SatranSite, SatranWindow } from "./satran";
+import type { AreaShape } from "./satranArea";
+import { SATRAN_KINDS, SatranModel, SatranPass, SatranResult, SatranSat, SatranSensor, SatranSite, SatranWindow } from "./satran";
 import type { SatranScanRequest, SatranScanResponse } from "./satran.worker";
+import type { SensorConfig, SensorId } from "./sensor";
 
 export interface SatranScanInput {
   sats: SatranSat[];
   objects: SpaceObject[];
   /** The enabled sites (window.site indexes this list). */
   sites: SatranSite[];
+  /** The borders of the country sites, by site id. */
+  areas: Map<string, AreaShape>;
+  /** Our sensors, with the Sensor tab's settings. */
+  sensors: { id: SensorId; config: SensorConfig }[];
   t0: number;
   t1: number;
   stepS: number;
@@ -27,7 +34,8 @@ export function runSatranScan(p: SatranScanInput, onProgress?: (f: number) => vo
     for (const w of workers) w.terminate();
     workers.length = 0;
   };
-  const result = (windows: SatranWindow[]): SatranResult => ({
+  const steps = Math.max(1, Math.floor((p.t1 - p.t0) / (p.stepS * 1000)) + 1);
+  const result = (windows: SatranWindow[], passes: SatranPass[], darkSteps: number[]): SatranResult => ({
     t0: p.t0,
     t1: p.t1,
     stepS: p.stepS,
@@ -35,21 +43,36 @@ export function runSatranScan(p: SatranScanInput, onProgress?: (f: number) => vo
     sats,
     model: p.model,
     windows: windows.sort((a, b) => a.startMs - b.startMs),
+    sensors: p.sensors.map(
+      ({ id, config: c }, k): SatranSensor => ({
+        id,
+        name: c.site.name,
+        kind: c.kind,
+        latDeg: c.site.latDeg,
+        lonDeg: c.site.lonDeg,
+        darkSteps: darkSteps[k] ?? 0,
+        steps,
+        staring: c.kind === "optical" && c.mode === "staring",
+      })
+    ),
+    passes: passes.sort((a, b) => a.startMs - b.startMs),
     computedMs: Date.now(),
     durationMs: performance.now() - started,
   });
 
   const promise = new Promise<SatranResult>((resolve, reject) => {
     rejectFn = reject;
-    if (!sats.length || !p.sites.length) {
+    if (!sats.length || (!p.sites.length && !p.sensors.length)) {
       settled = true;
-      resolve(result([]));
+      resolve(result([], [], []));
       return;
     }
     const threads = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 1, Math.ceil(sats.length / 40)));
     const size = Math.ceil(sats.length / threads);
     const parts = Array.from({ length: threads }, (_, k) => sats.slice(k * size, (k + 1) * size)).filter((x) => x.length);
     const done: SatranWindow[][] = [];
+    const donePasses: SatranPass[][] = [];
+    let dark: number[] = [];
     const fraction = new Array(parts.length).fill(0);
     const fail = (message: string) => {
       if (settled) return;
@@ -71,11 +94,13 @@ export function runSatranScan(p: SatranScanInput, onProgress?: (f: number) => vo
           fail(msg.message);
         } else {
           done.push(msg.windows);
+          donePasses.push(msg.passes);
+          dark = msg.darkSteps; // the same in every worker (the sensors' sites, not the satellites)
           w.terminate();
           if (done.length === parts.length) {
             settled = true;
             workers.length = 0;
-            resolve(result(done.flat()));
+            resolve(result(done.flat(), donePasses.flat(), dark));
           }
         }
       };
@@ -88,7 +113,11 @@ export function runSatranScan(p: SatranScanInput, onProgress?: (f: number) => vo
         epochs: Float64Array.from(part, (s) => p.objects[s.i].epochMs),
         ids: Int32Array.from(part, (s) => s.i),
         kinds: Uint8Array.from(part, (s) => SATRAN_KINDS.indexOf(s.kind)),
-        sites: p.sites.map(({ latDeg, lonDeg, radiusKm }) => ({ latDeg, lonDeg, radiusKm })),
+        types: part.map((s) => p.objects[s.i].type),
+        rcs: part.map((s) => p.objects[s.i].rcs),
+        sites: p.sites.map(({ id, latDeg, lonDeg, radiusKm }) => ({ latDeg, lonDeg, radiusKm, area: p.areas.get(id) })),
+        own: part.map((s) => s.own ?? null),
+        sensors: p.sensors.map((s) => s.config),
         t0: p.t0,
         t1: p.t1,
         stepS: p.stepS,

@@ -121,15 +121,21 @@ of a country, EU SST re-entry predictions, conjunctions and RPO, and the GEO bel
   medium and long term) open as PDFs. See *EU SST fragmentation data*.
 - **SATRAN.** Satellite reconnaissance advance notice: when imaging, radar, SIGINT and
   early-warning satellites can observe your sites, and the gaps between them. Add sites (a
-  point and an optional radius, typed in or picked on the map), choose the satellites by
-  type, operator and owner, and compute 24 h, 3 days or 7 days from the clock. The panel
-  lists the coming windows (who, from when to when, highest elevation, the direction it
-  comes from), says what is in view now and when the site is next free, and lists the gaps
-  longer than a minimum you choose; *Export CSV* saves the windows. On the globe the
-  satellites that can observe a site at the clock are larger and drawn in full colour, with
-  their orbits; the others are dimmed or hidden. The time bar has one row per site with its
-  windows by type. An indicative planning aid from open sources, not an official SATRAN
-  product. See *SATRAN*.
+  point and an optional radius, typed in or picked on the map, or a whole country), choose the
+  satellites by type, operator and owner, adjust particular satellites (leave one out, always
+  include one, its type and model values), and compute 24 h, 3 days or 7 days from the clock.
+  The panel lists the coming windows (who, from when to when, highest elevation, the direction
+  it comes from), says what is in view now and when the site is next free, and lists the gaps
+  longer than a minimum you choose; *Export CSV* saves the windows, *Calendar* and *Free
+  periods* save them or the gaps as calendar files (.ics). On the globe the satellites that
+  can observe a site at the clock are larger and drawn in full colour, with their orbits; the
+  others are dimmed or hidden. Coverage rings show how far from a site a satellite can be, and
+  pass strips the ground track and observable swath of the windows now or in the next 3 hours.
+  The time bar has one row per site with its windows by type. The *Our sensors* view turns it
+  round: when the Utsteinen telescope and the Elsenborn radar can detect those satellites, and
+  whether one of them saw a satellite shortly before each warning. Lines of sight join each
+  site or sensor to the satellites in view. An indicative planning aid from open sources, not
+  an official SATRAN product. See *SATRAN*.
 
 The plots sit in a dock at the bottom right that can be resized from its top-left corner
 (the size is remembered) or closed; they are not part of recorded movies.
@@ -392,14 +398,66 @@ CSV.
     the point beneath it; day and night;
   - SIGINT: the satellite at least 5° above the site's horizon;
   - early warning: above the horizon.
-  The assumptions can be changed in the tab. The scan propagates every chosen satellite with
+  The assumptions can be changed in the tab, for all satellites or for particular ones (see
+  below). The scan propagates every chosen satellite with
   the f64 SGP4 in Web Workers, in steps of 10 s (15 s for 7 days), and finds the window edges
   between steps. Seven days for three sites take about 1 s for the military optical and radar
   satellites (about 120), 2 s with SIGINT and early warning (about 270) and 6 s with the
   commercial ones too (about 900), on a recent laptop.
-- **Sites stay in your browser.** They are kept in this browser's storage (`localStorage`)
-  and are never sent to the server; the scan runs in the browser. *Export* saves them to a
-  JSON file and *Import…* reads one back, to keep them or share them. At most 20 sites.
+- **Countries as sites.** A site can be a whole country (Natural Earth borders, the same as
+  the Country tab), all its parts or its main territory only. A window starts when the
+  satellite can observe any point of it: the point beneath it within reach of the nearest
+  border point or inside the country, and for radar the farthest point beyond the inner
+  ring. The borders are simplified to at most 2,500 vertices (Belgium keeps 164, within about
+  1 km; Norway 2,405, within 3 km) and every island is kept. The elevation, directions and
+  range in the list are seen from the country's centre; for optical satellites the Sun is
+  taken beneath the satellite, since a country's parts can be hours apart. Checked against a
+  1 s brute-force search on the original borders: Belgium 19 of 19 windows over a day, France
+  69 of 69 over two days and Norway 100 of 102 (the two missed lasted 3 and 7 s, less than
+  a step), start and end within 3 s. A large country costs more: 7 days for the 38
+  Chinese and Russian military imaging satellites take about 1.3 s for a point or Belgium,
+  4 s for the United States and 6 s for Russia in one worker (the scan splits the satellites
+  over several).
+- **On the globe.** *Coverage rings* (Display) circle each point site: within the outer ring
+  the point beneath an optical satellite is close enough to observe the site; for radar
+  between the inner and outer ring. They are drawn for the selected satellites' median
+  altitude (below 2,000 km) per type, so a satellite higher or lower reaches farther or
+  less far. In the *Our sensors* view the rings circle our sensors (their elevation limits
+  and range). *Pass strips* draw, for the windows now (or in the next 3 hours), the ground
+  track over the window and the edges of the ground the satellite can observe, with each
+  satellite's own model values; at most 12, imaging first. Countries are drawn with their
+  borders.
+- **Calendar files.** *Calendar* saves the warning windows from the clock on as an iCalendar
+  file (.ics, margins included, the site chosen above or all), *Free periods* the gaps of at
+  least the minimum, and in the *Our sensors* view *Calendar* the passes. The events are in
+  UTC, do not block time and carry the notice that this is an indicative aid. Made in the
+  browser, nothing is uploaded.
+- **Satellite settings.** Your own assessment of particular satellites: leave one out
+  whatever the filter, always include one (also one GCAT does not list, from the catalogue,
+  e.g. a payload you know to be a reconnaissance satellite), give it a different type, or its
+  own model values (off-nadir angle, Sun, incidence, elevation, margin; empty: the generic
+  values). Search by name or NORAD number, or take the selected object. The scan, the CSV, the
+  calendar and the strips use them. At most 300.
+- **Our sensors on their satellites.** The *Our sensors* view runs the Sensor tab's
+  detection models of the Utsteinen telescope and the Elsenborn radar, with that tab's settings
+  (*Settings* opens it), over the same satellites in the same scan. A satellite counts when the
+  sensor would detect it: its field of regard and range, and for the telescope a dark sky, the
+  satellite in sunlight and bright enough; for the radar its radar cross-section at that range.
+  Detections less than 2 minutes apart are one pass. The view lists the passes (highest
+  elevation, brightest magnitude or margin above the radar's detection threshold, direction),
+  the passes and satellites per sensor, the satellites never within reach (for the radar,
+  everything beyond 2,000 km, such as geostationary satellites), and when a telescope is never
+  dark enough (Utsteinen from about 8 October to 4 March, the Antarctic summer: the Sun stays
+  above −12°) when it next is. *Ahead of the warnings* says, per site, how many warning windows come after a pass of
+  ours of the same satellite that ended 10 minutes to 6, 12 or 24 hours before (a fresh own
+  track confirms the warning and shows a manoeuvre); each warning's tooltip and the warnings
+  CSV give that pass. *Export CSV* saves the passes. Simulated from the published orbits, not
+  real observations. Checked against a 1 s brute-force search over a day: the radar's 120
+  passes all found, start and end within 5 s.
+- **Sites and satellite settings stay in your browser.** They are kept in this browser's
+  storage (`localStorage`) and are never sent to the server; the scan runs in the browser.
+  *Export* saves them to a JSON file and *Import…* reads one back, to keep them or share
+  them. At most 20 sites.
 - **What it does not know.** Real sensor modes and agility, tasking, which satellites are
   in use, cloud cover (no weather layer: it would send the sites to an outside service), and
   satellites with no public element sets. SIGINT and early
@@ -548,8 +606,10 @@ lib/fragmentation.ts      fragmentation events (from the FG API), histories, an 
 lib/fragHistoryServer.ts  Space-Track history download, reduction and storage (server only)
 pages/api/gcat-*.ts       SATRAN: stored payload list (gcat-data), GCAT download (gcat-update)
 lib/gcatServer.ts         GCAT psatcat download, reduction to the SATRAN payload list, storage (server only)
-lib/satran.ts             SATRAN model: payload kinds, filters, access geometry, sites, windows, gaps, CSV
-lib/satranScan.ts         SATRAN scan front end (satran.worker.ts: SGP4 and access windows per worker)
+lib/satran.ts             SATRAN model: payload kinds, filters, access geometry, sites, windows, gaps, our
+                          sensors' passes and the pass before each warning, satellite settings, rings, CSV, calendar
+lib/satranArea.ts         SATRAN country sites: simplified borders, nearest and farthest distances
+lib/satranScan.ts         SATRAN scan front end (satran.worker.ts: SGP4, access windows and our sensors' models per worker)
 lib/spaceTrack.ts         Space-Track sign-in and queries (server only)
 lib/privateStore.ts       private Blob folder (local data/ fallback) for stored files
 vercel.json               Vercel Cron schedule for the EU SST refresh
@@ -570,7 +630,7 @@ lib/sensorReach.ts        sensor-reach scan (could see / could detect over a win
 Components/ReachBar.tsx   bottom bar of the sensor-reach view
 lib/cesiumPerf.ts         two speed fixes for Cesium's point collection (see Cesium with Next.js)
 lib/scenarios/*           country, re-entry, conjunction (RIC frame, camera riding), GEO (ring, waterfall) and
-                          fragmentation (roles, breakup point, osculating elements) and SATRAN (sites, in view) overlays
+                          fragmentation (roles, breakup point, osculating elements) and SATRAN (sites and borders, in view, coverage rings, pass strips) overlays
 lib/conjunction.ts        closest-approach search and RIC decomposition (SGP4, f64)
 lib/reentry/corridor.ts   track alignment to EU SST, re-entry probability map, AOI shares
 lib/recorder.ts           screenshots, time-lapse (Mediabunny) and live recording
